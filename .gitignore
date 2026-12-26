@@ -1,0 +1,17 @@
+/target/
+/.pairtern/
+/runs/
+/.local/
+/prompt_session-handover.md
+/docs/plan.md
+.env
+.env.*
+*.log
+*.tmp
+*.pdb
+*.exe
+/.idea/
+/.vs/
+/.vscode/
+Thumbs.db
+.DS_Store
