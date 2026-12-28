@@ -42,7 +42,7 @@ cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-W03 runs **48 tests per profile** (1 unit test, 22 protocol integration tests, and 25 simulation integration tests). They cover competing claims, corrupt records, Windows junctions, interrupted runs, and attempts to change a decision before ACK. Tests use isolated workspaces and need no AI account.
+Each profile runs **82 tests** (5 unit tests and 22 protocol, 25 simulation and 30 handoff integration tests). Run `cargo test --frozen --test handoff` for the [handoff API](handoff.md) alone. These tests cover competing claims, receipt conflicts, interrupted runs and changes before ACK. They use isolated workspaces and require no AI account.
 
 ## Use both command names
 
@@ -84,7 +84,7 @@ $demo.FullName
 
 The first `pending` prints `No pending runs.` All three outcomes have been handled. The second lists one `ack_pending` run with a saved `rejected` decision. To inspect it, return to the demo directory with `Set-Location -LiteralPath $demo.FullName` and use `ptern status <RUN_ID>` with the ID from `pending`.
 
-Only `simulate` writes local data. It saves protocol records in `.pairtern/runs/<run_id>/` and the result or failure evidence in `.pairtern/artifacts/<run_id>/result.json`. The demo directory remains until you remove it. See the [simulation guide](simulation.md) for all three stopping points.
+Among CLI commands, only `simulate` writes local data. It saves protocol records in `.pairtern/runs/<run_id>/` and the result or failure evidence in `.pairtern/artifacts/<run_id>/result.json`. The demo directory remains until you remove it. See the [simulation guide](simulation.md) for all three stopping points.
 
 ## CLI exit codes
 

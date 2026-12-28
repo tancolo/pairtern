@@ -42,7 +42,7 @@ cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-W03 在每种构建模式下均运行 **48 项测试**（1 项单元测试、22 项协议集成测试和 25 项模拟集成测试）。测试覆盖并发认领、损坏记录、Windows 目录联接、中断状态和写入 ACK 前结论被改动的情况。测试使用隔离工作区，无需 AI 账号。
+每种构建模式运行 **82 项测试**，包括 5 项单元测试，以及协议 22 项、模拟 25 项、交接 30 项集成测试。可用 `cargo test --frozen --test handoff` 单独运行[交接 API](handoff.zh-CN.md) 集成测试。测试覆盖并发认领、回执冲突、运行中断和 ACK 前记录被改动等情况，使用隔离工作区，无需 AI 账号。
 
 ## 使用两个命令名
 
@@ -84,7 +84,7 @@ $demo.FullName
 
 第一次执行 `pending` 会显示 `No pending runs.`，三种结果均已处理完毕。第二次会列出一条 `ack_pending` 记录，已保存的结论为 `rejected`。如需查看详情，执行 `Set-Location -LiteralPath $demo.FullName` 回到示例目录，再将 `ptern status <RUN_ID>` 中的占位符换成 `pending` 输出的运行编号。
 
-只有 `simulate` 会写入本地数据。协议记录保存在 `.pairtern/runs/<run_id>/`，交付结果或失败证据保存在 `.pairtern/artifacts/<run_id>/result.json`。示例目录会保留到你手动删除为止。三个可选的停止阶段详见[模拟交付指南](simulation.zh-CN.md)。
+在命令行子命令中，只有 `simulate` 会写入本地数据。协议记录保存在 `.pairtern/runs/<run_id>/`，交付结果或失败证据保存在 `.pairtern/artifacts/<run_id>/result.json`。示例目录会保留到你手动删除为止。三个可选的停止阶段详见[模拟交付指南](simulation.zh-CN.md)。
 
 ## 命令行退出码
 
