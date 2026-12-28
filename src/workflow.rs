@@ -772,7 +772,7 @@ fn check_binding(field: &'static str, expected: &str, actual: &str) -> Result<()
     Ok(())
 }
 
-fn verify_expected_state<B: ProtocolBackend>(
+pub(crate) fn verify_expected_state<B: ProtocolBackend>(
     base_path: &Path,
     backend: &B,
     run_id: &RunId,
@@ -881,7 +881,7 @@ fn verify_before_ack<B: ProtocolBackend>(
     })
 }
 
-fn verify_resolution_matches(
+pub(crate) fn verify_resolution_matches(
     source: &str,
     expected: &ResolutionRecord,
     actual: &ResolutionRecord,
@@ -932,7 +932,7 @@ fn verify_resolution_matches(
     Ok(())
 }
 
-fn write_artifact_exclusive(
+pub(crate) fn write_artifact_exclusive(
     base_path: &Path,
     artifact: &DeliveryArtifact,
 ) -> Result<Digest, SimulationError> {
@@ -1008,7 +1008,7 @@ fn write_artifact_exclusive(
     }
 }
 
-fn resolve_existing_artifact_file(
+pub(crate) fn resolve_existing_artifact_file(
     base_path: &Path,
     run_id: &RunId,
 ) -> Result<PathBuf, SimulationError> {
@@ -1030,7 +1030,7 @@ fn resolve_existing_artifact_file(
     Ok(file_path)
 }
 
-fn read_protocol_record<T: DeserializeOwned>(
+pub(crate) fn read_protocol_record<T: DeserializeOwned>(
     base_path: &Path,
     run_id: &RunId,
     file_name: &str,
@@ -1066,7 +1066,10 @@ fn read_protocol_record<T: DeserializeOwned>(
     })
 }
 
-fn read_bounded_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, SimulationError> {
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    label: &str,
+) -> Result<Vec<u8>, SimulationError> {
     let meta = fs::symlink_metadata(path).map_err(|err| io_err("inspect file", err))?;
     if is_reparse_or_symlink(&meta) {
         return Err(SimulationError::UnsafeArtifactPath {
@@ -1101,7 +1104,7 @@ fn read_bounded_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, Simula
     Ok(buf)
 }
 
-fn verify_base_dir_exists(base_path: &Path) -> Result<(), SimulationError> {
+pub(crate) fn verify_base_dir_exists(base_path: &Path) -> Result<(), SimulationError> {
     let meta = fs::symlink_metadata(base_path).map_err(|err| io_err("inspect base path", err))?;
     if is_reparse_or_symlink(&meta) {
         return Err(SimulationError::UnsafeArtifactPath {
@@ -1118,7 +1121,10 @@ fn verify_base_dir_exists(base_path: &Path) -> Result<(), SimulationError> {
     Ok(())
 }
 
-fn ensure_child_dir(parent: &Path, child_name: &str) -> Result<PathBuf, SimulationError> {
+pub(crate) fn ensure_child_dir(
+    parent: &Path,
+    child_name: &str,
+) -> Result<PathBuf, SimulationError> {
     if let Some((path, meta)) = find_exact_child(parent, child_name)? {
         if !meta.is_dir() {
             return Err(SimulationError::UnsafeArtifactPath {
@@ -1149,7 +1155,10 @@ fn ensure_child_dir(parent: &Path, child_name: &str) -> Result<PathBuf, Simulati
     }
 }
 
-fn require_child_dir(parent: &Path, child_name: &str) -> Result<PathBuf, SimulationError> {
+pub(crate) fn require_child_dir(
+    parent: &Path,
+    child_name: &str,
+) -> Result<PathBuf, SimulationError> {
     let Some((path, meta)) = find_exact_child(parent, child_name)? else {
         return Err(SimulationError::ArtifactMissing {
             path: child_name.to_string(),
@@ -1164,7 +1173,7 @@ fn require_child_dir(parent: &Path, child_name: &str) -> Result<PathBuf, Simulat
     Ok(path)
 }
 
-fn find_exact_child(
+pub(crate) fn find_exact_child(
     parent: &Path,
     expected: &str,
 ) -> Result<Option<(PathBuf, fs::Metadata)>, SimulationError> {
@@ -1203,14 +1212,14 @@ fn find_exact_child(
 }
 
 #[cfg(windows)]
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 

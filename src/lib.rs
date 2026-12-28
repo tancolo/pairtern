@@ -1,11 +1,33 @@
 #![forbid(unsafe_code)]
 
+pub mod handoff;
+pub mod host;
+pub mod notification;
 pub mod protocol;
 pub mod query;
 pub mod simulation;
 pub mod storage;
 pub mod workflow;
 
+pub use handoff::{
+    CLAIM_RECEIPT_VERSION, ClaimReceipt, ExternalReviewSubmission, HandoffClaimGrant, HandoffError,
+    HandoffFinishReport, HandoffStartOptions, HandoffStartReport, NotificationDispatchReport,
+    NotificationInspection, OriginalTaskCriteria, ReviewEvidenceBundle, UntrustedDeliveryEvidence,
+    claim_handoff, claim_handoff_with_deps, compute_claim_receipt, dispatch_handoff_notification,
+    dispatch_handoff_notification_with_deps, finish_handoff, finish_handoff_with_deps,
+    inspect_handoff_notification, inspect_handoff_notification_with_deps, load_review_evidence,
+    load_review_evidence_with_deps, start_handoff, start_handoff_with_deps,
+};
+pub use host::{
+    CapturedNotification, EVENT_ID_PREFIX, EventId, HostContext, HostDispatchResult, HostError,
+    MockHost, NotificationEvent, NotificationHost, SafeReasonCode, SessionUuid,
+};
+pub use notification::{
+    INTENT_FILE, MAX_NOTIFICATION_BYTES, NOTIFICATION_SCHEMA_VERSION, NOTIFICATIONS_DIR_NAME,
+    NotificationError, NotificationIntentRecord, NotificationReceiptRecord,
+    NotificationReceiptState, NotificationReceiptStatus, RECEIPT_FILE, UncertainReason,
+    build_safe_notification_message, compute_event_id, intent_path, notification_dir, receipt_path,
+};
 pub use protocol::{
     AckRecord, ClaimDeliveryInput, ClaimRecord, CreateRunInput, DeliveryOutcome, DeliveryReceipt,
     DeliveryRecord, DeliveryStatus, Digest, MessageId, NonEmptyText, PROTOCOL_VERSION,
