@@ -20,7 +20,7 @@ Check that the active toolchain is `1.101.0-x86_64-pc-windows-msvc` and the path
 
 ## Prepare dependencies
 
-The library uses `serde` with derive support and `serde_json` for the [v1 protocol](protocol.md). [Cargo.lock](../Cargo.lock) pins the dependency graph. With network access, populate the cache before the first offline build or after the lockfile changes.
+The library uses `serde` with derive support and `serde_json` for the [v1 protocol](protocol.md). The simulation uses `sha2` to compute SHA-256 digests for the task input and the exact bytes of the delivery artifact. These checks detect content changes but do not authenticate the sender. [Cargo.lock](../Cargo.lock) pins the dependency graph. With network access, populate the cache before the first offline build or after the lockfile changes.
 
 ```powershell
 cargo fetch --locked
@@ -38,10 +38,11 @@ cargo build --frozen
 cargo clippy --frozen --all-targets -- -D warnings
 cargo test --frozen
 cargo build --release --frozen
+cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-The W02 baseline has **23 tests per profile** (1 unit test and 22 integration tests). The suite exercises the real CLI, competing claims, corrupt records, Windows junctions, and cleanup of temporary files and directories. Tests use isolated workspaces and need no AI account.
+W03 runs **48 tests per profile** (1 unit test, 22 protocol integration tests, and 25 simulation integration tests). They cover competing claims, corrupt records, Windows junctions, interrupted runs, and attempts to change a decision before ACK. Tests use isolated workspaces and need no AI account.
 
 ## Use both command names
 
@@ -61,10 +62,36 @@ $LASTEXITCODE
 
 In an empty workspace, expect `No pending runs.` and exit code `0`. To inspect an existing run, switch to its workspace and run `ptern status run-001` with the actual run ID. Both command names read `.pairtern/runs/` relative to the working directory.
 
+## Try a temporary workspace
+
+After the setup above, run this example in the same PowerShell session. It creates a separate directory, returns to your original location, and prints the directory path so you can inspect the records.
+
+```powershell
+$demo = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+Push-Location -LiteralPath $demo.FullName
+try {
+    ptern simulate correct
+    ptern simulate flawed
+    ptern simulate failure
+    ptern pending
+    ptern simulate flawed --stop-after resolution
+    ptern pending
+} finally {
+    Pop-Location
+}
+$demo.FullName
+```
+
+The first `pending` prints `No pending runs.` All three outcomes have been handled. The second lists one `ack_pending` run with a saved `rejected` decision. To inspect it, return to the demo directory with `Set-Location -LiteralPath $demo.FullName` and use `ptern status <RUN_ID>` with the ID from `pending`.
+
+Only `simulate` writes local data. It saves protocol records in `.pairtern/runs/<run_id>/` and the result or failure evidence in `.pairtern/artifacts/<run_id>/result.json`. The demo directory remains until you remove it. See the [simulation guide](simulation.md) for all three stopping points.
+
+## CLI exit codes
+
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Query succeeded or help was displayed |
-| `1` | Missing run, inconsistent records, or I/O error |
+| `0` | Help or query succeeded, or the simulation completed or stopped as requested, including `rejected` and `failure_explained` |
+| `1` | Missing run, inconsistent records, integrity check failure, or I/O error |
 | `2` | Invalid arguments, command, or run ID |
 
 ## Local data

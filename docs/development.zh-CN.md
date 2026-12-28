@@ -20,7 +20,7 @@ rustup which cargo
 
 ## 准备依赖
 
-Rust 库使用启用派生宏的 `serde` 和 `serde_json` 实现 [v1 协议](protocol.zh-CN.md)。[Cargo.lock](../Cargo.lock) 固定依赖版本。首次离线构建前或锁文件变化后，在可联网的环境中执行以下命令，提前缓存依赖。
+Rust 库使用启用派生宏的 `serde` 和 `serde_json` 实现 [v1 协议](protocol.zh-CN.md)。模拟流程使用 `sha2` 计算任务输入和交付物实际字节的 SHA-256 摘要，用于检测内容变化，不能验证发送者身份。[Cargo.lock](../Cargo.lock) 固定依赖版本。首次离线构建前或锁文件变化后，在可联网的环境中执行以下命令，提前缓存依赖。
 
 ```powershell
 cargo fetch --locked
@@ -38,10 +38,11 @@ cargo build --frozen
 cargo clippy --frozen --all-targets -- -D warnings
 cargo test --frozen
 cargo build --release --frozen
+cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-W02 基线在每种构建模式下均包含 **23 项测试**（1 项单元测试和 22 项集成测试）。测试覆盖真实命令行、并发认领、损坏记录、Windows 目录联接以及临时文件和目录的清理。测试使用隔离工作区，无需 AI 账号。
+W03 在每种构建模式下均运行 **48 项测试**（1 项单元测试、22 项协议集成测试和 25 项模拟集成测试）。测试覆盖并发认领、损坏记录、Windows 目录联接、中断状态和写入 ACK 前结论被改动的情况。测试使用隔离工作区，无需 AI 账号。
 
 ## 使用两个命令名
 
@@ -61,10 +62,36 @@ $LASTEXITCODE
 
 在空工作区中，预期输出为 `No pending runs.`，退出码为 `0`。要查看已有运行，请进入对应的工作区，将 `ptern status run-001` 中的编号换成实际运行编号后执行。两个命令都从当前工作目录下的 `.pairtern/runs/` 读取记录。
 
+## 在临时工作区试用
+
+完成上述配置后，在同一个 PowerShell 会话中运行以下示例。它会创建独立目录，执行结束后返回原目录，并输出临时目录路径，方便查看记录。
+
+```powershell
+$demo = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+Push-Location -LiteralPath $demo.FullName
+try {
+    ptern simulate correct
+    ptern simulate flawed
+    ptern simulate failure
+    ptern pending
+    ptern simulate flawed --stop-after resolution
+    ptern pending
+} finally {
+    Pop-Location
+}
+$demo.FullName
+```
+
+第一次执行 `pending` 会显示 `No pending runs.`，三种结果均已处理完毕。第二次会列出一条 `ack_pending` 记录，已保存的结论为 `rejected`。如需查看详情，执行 `Set-Location -LiteralPath $demo.FullName` 回到示例目录，再将 `ptern status <RUN_ID>` 中的占位符换成 `pending` 输出的运行编号。
+
+只有 `simulate` 会写入本地数据。协议记录保存在 `.pairtern/runs/<run_id>/`，交付结果或失败证据保存在 `.pairtern/artifacts/<run_id>/result.json`。示例目录会保留到你手动删除为止。三个可选的停止阶段详见[模拟交付指南](simulation.zh-CN.md)。
+
+## 命令行退出码
+
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 查询成功或已显示帮助 |
-| `1` | 运行不存在、记录异常或发生 I/O 错误 |
+| `0` | 显示帮助、查询成功、模拟按要求完成或暂停，包括结论为 `rejected` 或 `failure_explained` 的情况 |
+| `1` | 运行不存在、记录异常、完整性检查失败或发生 I/O 错误 |
 | `2` | 参数、命令或运行编号无效 |
 
 ## 本地数据

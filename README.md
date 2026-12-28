@@ -2,41 +2,50 @@
 
 English · [简体中文](README.zh-CN.md)
 
-PairTern helps solo developers track work handed from one AI assistant to another for independent review. The goal is to approve a task once and get the review back in the original conversation.
+PairTern is a Windows-first tool for solo developers building a workflow where one AI assistant does the work and another independently reviews it in the original conversation.
 
-**W02 · Local handoff protocol and read-only CLI**
+**W03 · Offline handoff simulation**
 
-On Windows x64, you can inspect a run, see which results still need review, and spot incomplete or corrupt records. AI integrations, task scheduling, and automatic handoff are still planned.
+Try the full handoff on Windows x64 with a built-in leap-year task. A simulated worker delivers a result, an independent rule-based reviewer checks it, and PairTern saves the decision before recording an acknowledgment (ACK). The simulation runs locally without an AI account. Live AI integrations and automatic handoff to a conversation are still planned.
 
-## Try it from source
+## Try a flawed delivery
 
-With [Rust and the Windows build tools](docs/development.md) installed, run these commands in PowerShell from the repository root. The first build may download dependencies.
+Install [Rust and the Windows build tools](docs/development.md), then run these commands in PowerShell from the repository root. The first build may download dependencies. Each simulation creates a new run under `.pairtern/` in the current directory. To keep sample data outside the checkout, use the [temporary workspace walkthrough](docs/development.md#try-a-temporary-workspace).
 
 ```powershell
-cargo run --locked -- --help
+cargo run --locked -- simulate flawed
 cargo run --locked -- pending
 ```
 
-In a fresh checkout, the second command prints `No pending runs.` and exits successfully. The CLI reads `.pairtern/runs/` in the current directory and leaves it untouched.
+The worker reports success after testing only 2023 and 2024. The reviewer catches two wrong answers for 1900 and 2100 and flags missing coverage for 1900, 2000, and 2100.
 
-## Inspect a workspace
+```text
+delivery_outcome: success
+resolution: rejected
+state: completed
+```
 
-Once [the executable and launcher are on PATH](docs/development.md#use-both-command-names), open the workspace you want to inspect. Replace `run-001` with an existing run ID.
+Why does `pending` print `No pending runs.` in a fresh workspace? **Completed means the result was handled.** Read `resolution` to see whether the reviewer accepted it.
 
-| Command | What it shows |
-| --- | --- |
-| `pairtern --help` | Usage and exit codes |
-| `pairtern pending` | Incomplete and inconsistent runs, sorted by ID |
-| `pairtern status run-001` | One run’s state, review decision, and acknowledgment |
+## Compare the three scenarios
 
-`ptern` works as a shorter name for every command. The Windows launcher `ptern.cmd` passes arguments to `pairtern.exe` and returns its exit code.
+After [setting up both commands](docs/development.md#use-both-command-names), use either `pairtern` or its Windows shortcut `ptern`.
 
-## How handoffs work
+| Command | Simulated delivery | Resolution |
+| --- | --- | --- |
+| `ptern simulate correct` | All five years are correct and tested | `accepted` |
+| `ptern simulate flawed` | The worker misses the century rule | `rejected` |
+| `ptern simulate failure` | Compilation fails before a candidate is produced | `failure_explained` |
 
-The Rust library records each run, its delivery, an exclusive claim by the original thread, a decision, and an acknowledgment (ACK). Only the library writes records. The CLI cannot start tasks or claim results.
+## Inspect an unfinished run
 
-If a run shows `ack_pending`, the decision is already saved. Check the acknowledgment without repeating the review. A completed run can include a rejection or an explained failure.
+```powershell
+ptern simulate flawed --stop-after resolution
+ptern pending
+```
 
-[Protocol and run states](docs/protocol.md) · [Windows development guide](docs/development.md)
+Look for `ack_pending`. The decision is already saved, so only the acknowledgment needs checking. Use `ptern status <RUN_ID>` with the printed run ID to inspect it. You can also stop after `delivery` or `claim`. Each simulation starts a separate run. There is no automatic resume.
+
+`status`, `pending`, and `--help` are read-only. See the [simulation guide](docs/simulation.md) for the files written by `simulate`, the [protocol](docs/protocol.md) for record formats, and the [development guide](docs/development.md) for builds and tests.
 
 Distribution and licensing are still undecided.

@@ -2,41 +2,50 @@
 
 [English](README.md) · 简体中文
 
-PairTern 帮助个人开发者跟踪两个 AI 助手之间的任务交接。目标是让你只授权一次，由一个助手执行任务，另一个助手在原会话中独立复核并反馈结论。
+PairTern 是一款优先支持 Windows 的个人开发者工具。目标是由一个 AI 助手执行任务，另一个助手在原会话中独立复核。
 
-**W02 · 本地交接协议与只读命令行**
+**W03 · 离线模拟交付**
 
-在 Windows x64 上，你可以查看单次运行的状态、找出待复核的结果，并识别缺失或损坏的记录。AI 接入、任务调度和自动交接仍在规划中。
+在 Windows x64 上，你可以用内置的闰年判断任务体验完整交接流程。模拟执行器交付结果，独立的规则复核器检查结果，PairTern 先保存结论，再写入确认记录（ACK）。模拟在本地运行，无需 AI 账号。真实 AI 接入和自动回传原会话仍在规划中。
 
-## 从源码试用
+## 试一次含错交付
 
-安装 [Rust 和 Windows 构建工具](docs/development.zh-CN.md) 后，在仓库根目录打开 PowerShell，执行以下命令。首次构建可能需要下载依赖。
+安装 [Rust 和 Windows 构建工具](docs/development.zh-CN.md) 后，在仓库根目录打开 PowerShell，执行以下命令。首次构建可能需要下载依赖。每次模拟都会在当前目录的 `.pairtern/` 下创建一次新的运行。如需将示例数据保存在仓库外，请参考[临时工作区示例](docs/development.zh-CN.md#在临时工作区试用)。
 
 ```powershell
-cargo run --locked -- --help
+cargo run --locked -- simulate flawed
 cargo run --locked -- pending
 ```
 
-刚克隆的仓库里，第二条命令会输出 `No pending runs.` 并正常退出。命令行读取当前目录下的 `.pairtern/runs/`，不会创建或修改该目录及其中的记录。
+执行器只测试了 2023 年和 2024 年就报告成功。复核器发现 1900 年和 2100 年的判断有误，还指出测试遗漏了 1900、2000 和 2100 三个世纪年份。
 
-## 查看工作区
+```text
+delivery_outcome: success
+resolution: rejected
+state: completed
+```
 
-[将主程序和启动脚本放到 PATH 中](docs/development.zh-CN.md#使用两个命令名) 后，进入要查看的工作区。请将 `run-001` 换成已有的运行编号。
+为什么在全新的工作区里，`pending` 会显示 `No pending runs.`？**已完成表示这次交付已经处理完毕。** 是否通过复核要看 `resolution` 的值。
 
-| 命令 | 显示内容 |
-| --- | --- |
-| `pairtern --help` | 用法和退出码 |
-| `pairtern pending` | 按编号排序的未完成或状态异常的运行 |
-| `pairtern status run-001` | 单次运行的状态、复核结论和确认情况 |
+## 对比三种场景
 
-所有命令都可以用简写 `ptern`。Windows 启动脚本 `ptern.cmd` 将参数传给 `pairtern.exe`，并返回主程序的退出码。
+[配置两个命令名](docs/development.zh-CN.md#使用两个命令名) 后，可以使用 `pairtern` 或它在 Windows 上的简写 `ptern`。
 
-## 交接如何进行
+| 命令 | 模拟交付 | 处理结论 |
+| --- | --- | --- |
+| `ptern simulate correct` | 五个年份的判断均正确，测试覆盖完整 | `accepted` |
+| `ptern simulate flawed` | 执行器遗漏世纪年份规则 | `rejected` |
+| `ptern simulate failure` | 编译失败，未产生可供复核的候选 | `failure_explained` |
 
-Rust 库依次记录运行、交付、原线程的独占认领、处理结论和确认（ACK）。记录由库写入。命令行仅供查询，不能发起任务或认领结果。
+## 查看未完成的运行
 
-看到 `ack_pending` 时，处理结论已经保存。此时只需核对 ACK，避免重复复核。已完成的运行也可能是被拒绝的交付，或已经说明原因的失败。
+```powershell
+ptern simulate flawed --stop-after resolution
+ptern pending
+```
 
-[交接协议与运行状态](docs/protocol.zh-CN.md) · [Windows 开发指南](docs/development.zh-CN.md)
+找到状态为 `ack_pending` 的运行。此时结论已经保存，只需核对 ACK。将 `ptern status <RUN_ID>` 中的占位符换成输出里的运行编号，即可查看详情。也可以在 `delivery` 或 `claim` 阶段停止。每次模拟都创建独立的运行，当前不支持自动续跑。
+
+`status`、`pending` 和 `--help` 均为只读命令。请参阅[模拟交付指南](docs/simulation.zh-CN.md)了解 `simulate` 写入的文件，参阅[交接协议](docs/protocol.zh-CN.md)了解记录格式，或参阅[开发指南](docs/development.zh-CN.md)了解构建与测试步骤。
 
 发布方式与许可证仍待确定。
