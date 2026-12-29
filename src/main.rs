@@ -16,7 +16,7 @@ PairTern | Development handoff and offline simulation
 Usage:
   pairtern --help
   pairtern status <RUN_ID>
-  pairtern pending
+  pairtern pending [--json]
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
   pairtern handoff doctor                Windows, check live prerequisites
   pairtern handoff develop               Windows, one Gemini proposal from stdin
@@ -33,7 +33,7 @@ Launcher:
 Read-only commands (never create or modify files or directories):
   --help, -h         Show this help message
   status <RUN_ID>    Inspect derived protocol state for a single run
-  pending            List all incomplete or inconsistent runs sorted by ID
+  pending [--json]   List incomplete or inconsistent runs sorted by ID
 
 Offline simulation command (writes local .pairtern/ under cwd):
   simulate <SCENARIO> [--stop-after <STAGE>]
@@ -107,10 +107,11 @@ fn run_cli() -> ExitCode {
             eprintln!("Usage: pairtern status <RUN_ID>");
             ExitCode::from(2)
         }
-        ["pending"] => handle_pending(),
+        ["pending"] => handle_pending(false),
+        ["pending", "--json"] => handle_pending(true),
         ["pending", ..] => {
-            eprintln!("Error: `pending` does not accept additional arguments.");
-            eprintln!("Usage: pairtern pending");
+            eprintln!("Error: `pending` accepts only the optional --json flag.");
+            eprintln!("Usage: pairtern pending [--json]");
             ExitCode::from(2)
         }
         ["simulate", rest @ ..] => handle_simulate(rest),
@@ -160,29 +161,58 @@ fn handle_status(raw_run_id: &str) -> ExitCode {
     }
 }
 
-fn handle_pending() -> ExitCode {
+fn handle_pending(as_json: bool) -> ExitCode {
     let cwd = match env::current_dir() {
-        Ok(dir) => dir,
+        Ok(cwd) => cwd,
         Err(err) => {
-            eprintln!("Error: failed to determine current working directory: {err}");
+            if as_json {
+                println!("{}", serde_json::json!({ "error": "cwd_unavailable" }));
+            } else {
+                eprintln!("Error: failed to determine current working directory: {err}");
+            }
             return ExitCode::from(1);
         }
     };
-
-    match query_pending(&cwd) {
-        Ok(report) => {
-            print!("{}", format_pending(&report));
-            if report.has_inconsistent {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
+    let report = match query_pending(&cwd) {
+        Ok(report) => report,
         Err(err) => {
-            eprintln!("Error: {err}");
-            ExitCode::from(1)
+            if as_json {
+                println!("{}", serde_json::json!({ "error": "pending_unavailable" }));
+            } else {
+                eprintln!("Error: {err}");
+            }
+            return ExitCode::from(1);
         }
+    };
+    if as_json {
+        println!("{}", pending_json(&report));
+    } else {
+        print!("{}", format_pending(&report));
     }
+    if report.has_inconsistent {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+fn pending_json(report: &pairtern::PendingReport) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "run_id": entry.run_key.as_str(),
+                "state": entry.state.as_str(),
+                "verify_ack_only": entry.verify_ack_only,
+                "issue_count": entry.issues.len(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "has_inconsistent": report.has_inconsistent,
+        "entries": entries,
+    })
 }
 
 fn handle_simulate(args: &[&str]) -> ExitCode {

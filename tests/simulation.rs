@@ -1583,3 +1583,84 @@ fn resolution_tampered_during_ack_clock_callback_blocks_ack() {
         .expect("tampered resolution.json must remain on disk");
     assert_eq!(Some(on_disk), clock.tampered_bytes);
 }
+
+fn pending_output(base: &Path, code: i32) -> serde_json::Value {
+    let out = run_pairtern(base, &["pending", "--json"]);
+    assert_eq!(out.status.code(), Some(code));
+    assert!(out.stderr.is_empty());
+    assert_eq!(stdout_str(&out).lines().count(), 1);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn pending_json_empty_and_invalid_options_are_read_only() {
+    let tmp = ScopedTempDir::new("json");
+    assert_eq!(
+        pending_output(tmp.path(), 0),
+        serde_json::json!({"entries":[],"has_inconsistent":false})
+    );
+    for extra in ["--json", "other"] {
+        assert_eq!(
+            run_pairtern(tmp.path(), &["pending", "--json", extra])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert!(!tmp.path().join(STORE_DIR_NAME).exists());
+}
+
+#[test]
+fn pending_json_reports_sorted_states_without_review_data() {
+    use serde_json::json;
+    let tmp = ScopedTempDir::new("mix");
+    let p = tmp.path();
+    let mut expected = Vec::new();
+    let mut retained = Vec::new();
+    for (stage, state, ack) in [
+        ("resolution", "ack_pending", true),
+        ("delivery", "awaiting_review", false),
+        ("claim", "review_claimed", false),
+    ] {
+        let out = run_pairtern(p, &["simulate", "correct", "--stop-after", stage]);
+        assert!(out.status.success());
+        let id = extract_field(&stdout_str(&out), "run_id");
+        expected.push(json!({"run_id":id,"state":state,"verify_ack_only":ack,"issue_count":0}));
+        let path = run_file_path(p, &id, DELIVERY_FILE);
+        retained.push((path.clone(), fs::read(path).unwrap()));
+        assert!(!run_file_path(p, &id, ACK_FILE).exists());
+    }
+    assert!(run_pairtern(p, &["simulate", "correct"]).status.success());
+    expected.sort_by(|a, b| a["run_id"].as_str().cmp(&b["run_id"].as_str()));
+    let plain = run_pairtern(p, &["pending"]).stdout;
+    let report = json!({"entries":expected,"has_inconsistent":false});
+    assert_eq!(pending_output(p, 0), report);
+    assert_eq!(pending_output(p, 0), report);
+    assert_eq!(run_pairtern(p, &["pending"]).stdout, plain);
+    for (file, bytes) in retained {
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert!(!file.with_file_name(ACK_FILE).exists());
+    }
+}
+
+#[test]
+fn pending_json_redacts_diagnostics_and_preserves_error_exit() {
+    let tmp = ScopedTempDir::new("bad");
+    let path = run_file_path(tmp.path(), "broken", "run.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{\"private-marker\":1}").unwrap();
+    let report = pending_output(tmp.path(), 1);
+    let count = report["entries"][0]["issue_count"].as_u64().unwrap();
+    assert!(count > 0);
+    assert_eq!(
+        report,
+        serde_json::json!({"entries":[{"run_id":"broken","state":"inconsistent","verify_ack_only":false,"issue_count":count}],"has_inconsistent":true})
+    );
+    assert_eq!(fs::read(path).unwrap(), b"{\"private-marker\":1}");
+    let invalid = ScopedTempDir::new("file");
+    fs::write(invalid.path().join(STORE_DIR_NAME), b"private-marker").unwrap();
+    assert_eq!(
+        pending_output(invalid.path(), 1),
+        serde_json::json!({"error":"pending_unavailable"})
+    );
+}
