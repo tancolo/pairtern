@@ -184,6 +184,18 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
             return ExitCode::from(exec.exit_code);
         }
     };
+    if matches!(args, ["pack" | "changes", ..]) {
+        return match bundle_io(args, &cwd) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err((code, rc)) => {
+                println!("{}", serde_json::json!({"error":code}));
+                ExitCode::from(rc)
+            }
+        };
+    }
     #[cfg(windows)]
     if args == ["doctor"] {
         let (out, code) = match pairtern::native::doctor() {
@@ -194,7 +206,12 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
         return ExitCode::from(code);
     }
     #[cfg(windows)]
-    if args == ["develop"] {
+    if args == ["develop"] || args == ["bundle"] {
+        let action = if args == ["bundle"] {
+            "bundle"
+        } else {
+            "develop"
+        };
         let exec = match read_bounded_stdin(io::stdin())
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
@@ -203,12 +220,19 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
                 if !prompt.trim().is_empty()
                     && prompt.len() <= pairtern::development::MAX_PROMPT =>
             {
-                match pairtern::native::develop(&cwd, &prompt) {
-                    Ok(report) => start_output("develop", Ok(report)),
-                    Err(code) => HandoffCliOutput::error("develop", code).into_execution(1),
+                let result = if action == "bundle" {
+                    let text = prompt.trim_end_matches(['\r', '\n']);
+                    pairtern::bundle::verify(&cwd, text)
+                        .and_then(|_| pairtern::native::develop(&cwd, text))
+                } else {
+                    pairtern::native::develop(&cwd, &prompt)
+                };
+                match result {
+                    Ok(report) => start_output(action, Ok(report)),
+                    Err(code) => HandoffCliOutput::error(action, code).into_execution(1),
                 }
             }
-            _ => HandoffCliOutput::error("develop", "invalid_prompt").into_execution(2),
+            _ => HandoffCliOutput::error(action, "invalid_prompt").into_execution(2),
         };
         println!("{}", exec.stdout_json);
         return ExitCode::from(exec.exit_code);
@@ -218,6 +242,35 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
         execute_handoff_with_starter(args, &cwd, origin_env, io::stdin(), invoke_production_start);
     println!("{}", exec.stdout_json);
     ExitCode::from(exec.exit_code)
+}
+
+fn bundle_io(args: &[&str], cwd: &Path) -> Result<String, (&'static str, u8)> {
+    match args {
+        ["pack"] => {
+            let bytes = read_bounded_stdin(io::stdin()).map_err(|_| ("invalid_plan", 2))?;
+            let spec = std::str::from_utf8(&bytes).map_err(|_| ("invalid_plan", 2))?;
+            pairtern::bundle::pack(cwd, spec).map_err(|e| (e, 2))
+        }
+        ["changes", id] => {
+            let id = RunId::new(*id).map_err(|_| ("invalid_run", 2))?;
+            let c: ClaimReceipt =
+                read_and_parse_stdin(io::stdin()).map_err(|(rc, code)| (code, rc))?;
+            if c.run_id != id {
+                return Err(("claim_receipt_run_id_mismatch", 2));
+            }
+            let origin = resolve_origin(read_origin_env()).map_err(|e| (e, 1))?;
+            let review = load_review_evidence(cwd, origin.context(), &c)
+                .map_err(|_| ("unverified_claim", 1))?;
+            let UntrustedDeliveryEvidence::Development(dev) = review.untrusted_evidence else {
+                return Err(("wrong_task", 1));
+            };
+            let p = dev.proposal.ok_or(("no_proposal", 1))?;
+            let changes =
+                pairtern::bundle::changes(cwd, &dev.prompt, &p.text).map_err(|e| (e, 1))?;
+            Ok(serde_json::json!({"run_id":id,"untrusted":true,"changes":changes}).to_string())
+        }
+        _ => Err(("usage_invalid_arguments", 2)),
+    }
 }
 
 fn read_origin_env() -> OriginEnv {
@@ -422,7 +475,8 @@ fn start_output(
         Ok(report) => {
             let accepted = report.notification_accepted();
             let succeeded = accepted
-                && (action != "develop" || report.delivery_outcome == DeliveryOutcome::Success);
+                && (!matches!(action, "develop" | "bundle")
+                    || report.delivery_outcome == DeliveryOutcome::Success);
             let mut out = HandoffCliOutput::base(succeeded, action);
             out.run_id = Some(report.run_id);
             out.task_id = Some(report.task_id);

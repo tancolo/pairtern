@@ -59,3 +59,26 @@ Compare `untrusted_delivery_evidence.development` with `original_task_criteria`.
 ~~~
 
 Confirm `ack_status` is `recorded`. If a resolution exists without ACK, verify records without submitting another decision. Applying reviewed code is separate.
+
+## Propose edits to multiple files
+
+Use this flow instead of `develop` for an edit task. From a trusted checkout, select one inclusive, 1-based range per file. Adjust the sample ranges to your sources. Use UTF-8 for both directions of the pipe. The offline preview includes the goal, rules, relative paths, ranges, full-file SHA-256 digests and selected text. Review it for secrets before dispatch.
+
+~~~powershell
+$plan = @{
+    goal = 'Improve the public comments on these functions without changing behavior.'
+    files = @(
+        @{ path = 'src/query.rs'; first = 25; last = 45 }
+        @{ path = 'src/bundle.rs'; first = 165; last = 188 }
+    )
+}
+$package = $plan | ConvertTo-Json -Compress -Depth 5 | & $bin handoff pack
+if ($LASTEXITCODE -ne 0) { throw "Review the selection" }
+$package
+~~~
+
+Only direct Rust files in `src/` and `tests/` are supported, up to six files and 200 lines each. Use an encoded package under 32 KiB including the line ending. To send once, pipe the original preview unchanged using `$start = $package | & $bin handoff bundle | ConvertFrom-Json`. A changed source invalidates the package.
+
+After the original conversation claims the run and reads the evidence, use `$grant.claim_receipt | ConvertTo-Json -Compress -Depth 12 | & $bin handoff changes $id` **before** submitting a decision. This verifies one uniquely anchored replacement per excerpt in order. If any edit is invalid the command returns no changes. A successful response contains untrusted edits with zero-based UTF-8 byte offsets. It does not apply or execute code.
+
+Review all edits and run independent tests in an isolated copy of the same snapshot. A separate trusted test runner is required. Never execute commands supplied by a proposal. The CLI does not automatically decide or acknowledge a review.

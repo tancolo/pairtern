@@ -59,3 +59,26 @@ $grant.claim_receipt | ConvertTo-Json -Compress -Depth 12 |
 ~~~
 
 确认 `ack_status` 为 `recorded`。若有裁决却缺少 ACK，只核查记录，禁止重新裁决。采纳代码是后续独立操作。
+
+## 多文件提案
+
+需要修改多份文件时，可用下列流程替代 `develop`。在可信仓库中为每份文件选一段源码，行号从 1 开始，包含首尾行。示例行号请按实际源码调整。管道输入与输出均使用 UTF-8。离线预览包含需求、规则、相对路径、行号、整份文件的 SHA-256 摘要和选中原文。发送前核对是否含敏感信息。
+
+~~~powershell
+$plan = @{
+    goal = 'Improve the public comments on these functions without changing behavior.'
+    files = @(
+        @{ path = 'src/query.rs'; first = 25; last = 45 }
+        @{ path = 'src/bundle.rs'; first = 165; last = 188 }
+    )
+}
+$package = $plan | ConvertTo-Json -Compress -Depth 5 | & $bin handoff pack
+if ($LASTEXITCODE -ne 0) { throw "Review the selection" }
+$package
+~~~
+
+支持 `src/` 或 `tests/` 直属的 Rust 文件，最多 6 份，每份最多 200 行。编码后连同换行符请控制在 32 KiB 内。使用 `$start = $package | & $bin handoff bundle | ConvertFrom-Json` 原样发送一次。文件内容漂移会使包失效。
+
+原会话认领并读取证据后，在提交裁决前运行 `$grant.claim_receipt | ConvertTo-Json -Compress -Depth 12 | & $bin handoff changes $id`。每段只能按顺序替换一处唯一匹配的内容。任一项无效，整批不返回。输出为不可信的候选差异，偏移量从 0 开始，按 UTF-8 字节计算。命令不执行代码，也不写回工作树。
+
+审查全部改动后，使用独立的可信测试执行器在相同基线的隔离副本运行验证。禁止运行候选指定的命令。CLI 不会自动裁决或确认复核。

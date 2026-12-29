@@ -18,6 +18,9 @@ Usage:
   pairtern status <RUN_ID>
   pairtern pending [--json | --summary]
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
+  pairtern handoff pack                  Preview selected Rust source ranges from stdin
+  pairtern handoff bundle                Windows, send one verified package from stdin
+  pairtern handoff changes <RUN_ID>      Validate edits using a claim receipt on stdin
   pairtern handoff doctor                Windows, check live prerequisites
   pairtern handoff develop               Windows, one Gemini proposal from stdin
   pairtern handoff start <correct|flawed|failure>
@@ -42,7 +45,7 @@ Offline simulation command (writes local .pairtern/ under cwd):
                      Scenarios: correct, flawed, failure
                      Optional --stop-after stages: delivery, claim, resolution
 
-Handoff operations (single JSON output; require CODEX_THREAD_ID):
+Handoff operations (single JSON output; pack is offline, others require CODEX_THREAD_ID):
   handoff doctor     Check the live profile, account and subscription without sending a task
   handoff develop    Send one UTF-8 prompt (up to 32 KiB on stdin) and queue a notification
                      Review the untrusted proposal separately before applying changes
