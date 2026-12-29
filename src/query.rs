@@ -29,6 +29,17 @@ pub struct PendingReport {
     pub has_inconsistent: bool,
 }
 
+impl PendingReport {
+    /// Returns the number of pending entries grouped by state name.
+    pub fn state_counts(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.state.as_str()).or_insert(0) += 1;
+        }
+        counts
+    }
+}
+
 pub fn query_status(base_path: &Path, run_id: &RunId) -> Result<RunStatus, ProtocolError> {
     let raw = inspect_run_by_id(base_path, run_id)?;
     Ok(derive_run_status(raw))

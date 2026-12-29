@@ -1611,6 +1611,22 @@ fn pending_json_empty_and_invalid_options_are_read_only() {
 }
 
 #[test]
+fn pending_counts_group_states() {
+    let tmp = ScopedTempDir::new("cnt");
+    let p = tmp.path();
+    assert!(query_pending(p).unwrap().state_counts().is_empty());
+    for stage in ["delivery", "delivery", "resolution"] {
+        let out = run_pairtern(p, &["simulate", "correct", "--stop-after", stage]);
+        assert!(out.status.success());
+    }
+    assert!(run_pairtern(p, &["simulate", "correct"]).status.success());
+    assert_eq!(
+        query_pending(p).unwrap().state_counts(),
+        std::collections::BTreeMap::from([("ack_pending", 1), ("awaiting_review", 2)])
+    );
+}
+
+#[test]
 fn pending_json_reports_sorted_states_without_review_data() {
     use serde_json::json;
     let tmp = ScopedTempDir::new("mix");
@@ -1661,6 +1677,74 @@ fn pending_json_redacts_diagnostics_and_preserves_error_exit() {
     fs::write(invalid.path().join(STORE_DIR_NAME), b"private-marker").unwrap();
     assert_eq!(
         pending_output(invalid.path(), 1),
+        serde_json::json!({"error":"pending_unavailable"})
+    );
+}
+
+fn pending_summary(base: &Path, code: i32) -> serde_json::Value {
+    let out = run_pairtern(base, &["pending", "--summary"]);
+    assert_eq!(out.status.code(), Some(code));
+    assert!(out.stderr.is_empty());
+    assert_eq!(stdout_str(&out).lines().count(), 1);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn pending_summary_only_counts_open_runs_and_never_acknowledges() {
+    use serde_json::json;
+    let tmp = ScopedTempDir::new("sum");
+    let p = tmp.path();
+    assert_eq!(
+        pending_summary(p, 0),
+        json!({"total":0,"by_state":{},"has_inconsistent":false})
+    );
+    for flags in [
+        ["--json", "--summary"],
+        ["--summary", "--json"],
+        ["--summary", "--summary"],
+    ] {
+        assert_eq!(
+            run_pairtern(p, &["pending", flags[0], flags[1]])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert!(!p.join(STORE_DIR_NAME).exists());
+    for (scenario, stage) in [
+        ("failure", "delivery"),
+        ("failure", "delivery"),
+        ("correct", "resolution"),
+    ] {
+        assert!(
+            run_pairtern(p, &["simulate", scenario, "--stop-after", stage])
+                .status
+                .success()
+        );
+    }
+    assert!(run_pairtern(p, &["simulate", "correct"]).status.success());
+    let before = pending_output(p, 0);
+    assert_eq!(
+        pending_summary(p, 0),
+        json!({"total":3,"has_inconsistent":false,"by_state":{"awaiting_explanation":2,"ack_pending":1}})
+    );
+    assert_eq!(pending_output(p, 0), before);
+    let corrupt = run_file_path(p, "private-id", "run.json");
+    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+    fs::write(&corrupt, b"private-diagnostic").unwrap();
+    assert_eq!(
+        pending_summary(p, 1),
+        json!({"total":4,"has_inconsistent":true,"by_state":{"inconsistent":1,"ack_pending":1,"awaiting_explanation":2}})
+    );
+    assert_eq!(fs::read(corrupt).unwrap(), b"private-diagnostic");
+}
+
+#[test]
+fn pending_summary_reports_only_a_code_on_store_failure() {
+    let tmp = ScopedTempDir::new("err");
+    fs::write(tmp.path().join(STORE_DIR_NAME), b"secret").unwrap();
+    assert_eq!(
+        pending_summary(tmp.path(), 1),
         serde_json::json!({"error":"pending_unavailable"})
     );
 }

@@ -140,6 +140,7 @@ PairTern 仅作为**单一二进制文件**（`pairtern.exe`）交付，**不提
 - `pairtern status <RUN_ID>`（或 `ptern status <RUN_ID>`）：查看单个运行的推导状态、标识、结论、ACK 状态及可执行建议。
 - `pairtern pending`（或 `ptern pending`）：按确定性顺序输出所有未完成及不一致的运行。
 
+- `pairtern pending --summary` 输出单个 JSON 对象，含待办总数 `total`、各状态数量 `by_state` 和不一致标志 `has_inconsistent`。仅列出实际存在的待办状态，省略已完成任务及所有标识符。不一致条目仍计数，退出码为 1。查询错误与 `--json` 相同，两种格式不能混用。
 - `pairtern pending --json` 在标准输出返回一个 JSON 对象。空目录返回 `{"entries":[],"has_inconsistent":false}`。不传选项时保留原有文本格式。
 
 每项只含 `run_id`、`state`、`verify_ack_only` 和 `issue_count`。若 `verify_ack_only` 为真，说明裁决已保存，只核查 ACK，禁止重新复核。存在不一致条目时，`has_inconsistent` 为真，退出码为 1，其他条目仍保留。目录或存储查询失败时，退出码为 1，输出仅含 `error` 字段，值为 `cwd_unavailable` 或 `pending_unavailable`。条目名须当作不可信数据处理，列表本身不授予认领权限。

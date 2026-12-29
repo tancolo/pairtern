@@ -16,7 +16,7 @@ PairTern | Development handoff and offline simulation
 Usage:
   pairtern --help
   pairtern status <RUN_ID>
-  pairtern pending [--json]
+  pairtern pending [--json | --summary]
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
   pairtern handoff doctor                Windows, check live prerequisites
   pairtern handoff develop               Windows, one Gemini proposal from stdin
@@ -34,6 +34,7 @@ Read-only commands (never create or modify files or directories):
   --help, -h         Show this help message
   status <RUN_ID>    Inspect derived protocol state for a single run
   pending [--json]   List incomplete or inconsistent runs sorted by ID
+  pending --summary  Count runs by state without exposing identifiers
 
 Offline simulation command (writes local .pairtern/ under cwd):
   simulate <SCENARIO> [--stop-after <STAGE>]
@@ -107,11 +108,12 @@ fn run_cli() -> ExitCode {
             eprintln!("Usage: pairtern status <RUN_ID>");
             ExitCode::from(2)
         }
-        ["pending"] => handle_pending(false),
-        ["pending", "--json"] => handle_pending(true),
+        ["pending"] => handle_pending(PendingFormat::Text),
+        ["pending", "--json"] => handle_pending(PendingFormat::Json),
+        ["pending", "--summary"] => handle_pending(PendingFormat::Summary),
         ["pending", ..] => {
-            eprintln!("Error: `pending` accepts only the optional --json flag.");
-            eprintln!("Usage: pairtern pending [--json]");
+            eprintln!("Error: `pending` accepts either --json or --summary, or no flags.");
+            eprintln!("Usage: pairtern pending [--json | --summary]");
             ExitCode::from(2)
         }
         ["simulate", rest @ ..] => handle_simulate(rest),
@@ -161,7 +163,14 @@ fn handle_status(raw_run_id: &str) -> ExitCode {
     }
 }
 
-fn handle_pending(as_json: bool) -> ExitCode {
+enum PendingFormat {
+    Text,
+    Json,
+    Summary,
+}
+
+fn handle_pending(format: PendingFormat) -> ExitCode {
+    let as_json = !matches!(format, PendingFormat::Text);
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
@@ -184,10 +193,17 @@ fn handle_pending(as_json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if as_json {
-        println!("{}", pending_json(&report));
-    } else {
-        print!("{}", format_pending(&report));
+    match format {
+        PendingFormat::Text => print!("{}", format_pending(&report)),
+        PendingFormat::Json => println!("{}", pending_json(&report)),
+        PendingFormat::Summary => println!(
+            "{}",
+            serde_json::json!({
+                "total":report.entries.len(),
+                "by_state":report.state_counts(),
+                "has_inconsistent":report.has_inconsistent,
+            })
+        ),
     }
     if report.has_inconsistent {
         ExitCode::from(1)
