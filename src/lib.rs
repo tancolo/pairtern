@@ -2,11 +2,14 @@
 
 pub mod handoff;
 pub mod host;
+#[cfg(windows)]
+pub mod native;
 pub mod notification;
 pub mod protocol;
 pub mod query;
 pub mod simulation;
 pub mod storage;
+pub mod trusted;
 pub mod workflow;
 
 pub use handoff::{
