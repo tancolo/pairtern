@@ -4,9 +4,67 @@ English · [简体中文](handoff.zh-CN.md) · [PairTern](../README.md)
 
 ## Overview
 
-PairTern runs one simulated task and saves its delivery. The bound origin claims the run, checks the evidence against the original criteria and supplies a decision. PairTern verifies the saved decision before recording an acknowledgment (ACK).
+For a real task, see [Live development](live.md). On Windows, `handoff doctor` checks prerequisites and `handoff develop` sends a single text request to Gemini. The simulated `start` command remains separate. Both paths use the same persisted review protocol. The bound origin claims the run, checks the evidence against the original criteria and supplies a decision. PairTern verifies the saved decision before recording an acknowledgment (ACK).
 
-This guide documents the **Rust library API only**. Handoff operations are not exposed as CLI subcommands.
+This guide documents both the **Rust library API** and the **`ptern handoff` CLI interface** (available through the existing `pairtern.exe` and `ptern.cmd` launcher). For `start`, real host notification sending remains **disabled by policy** on Windows (preflight blocks with zero writes) and is rejected on non-Windows platforms without falling back to `MockHost`.
+
+## CLI Interface (`ptern handoff`)
+
+All handoff CLI operations resolve `.pairtern/` under the current working directory (`cwd`), read caller identity strictly from `CODEX_THREAD_ID` via `pairtern::trusted::OriginBinding::resolve` (with no CLI override flag and no default identity), and emit a **single JSON object** to stdout.
+
+### Subcommands
+
+- `ptern handoff start <correct|flawed|failure>`: delegates strictly to Windows `pairtern::native::start` (rejected on non-Windows; never falls back to `MockHost`). Real host sending is currently disabled by policy, so preflight rejects with exit code `1` and zero writes. If a delivery is created and host notification is not accepted (for example `LaunchBlocked`), the command preserves `run_id`, delivery records, and notification receipt state and exits `1`.
+- `ptern handoff inspect <RUN_ID>`: read-only verification via `inspect_handoff_notification` without resending.
+- `ptern handoff claim <RUN_ID>`: exclusive claim via `claim_handoff`; only the first successful claim emits `claim_receipt`.
+- `ptern handoff evidence <RUN_ID>`: reads a `ClaimReceipt` JSON object from stdin (max 64 KiB, strict schema, no duplicate/unknown keys or trailing data; `claim_receipt.run_id` must match `<RUN_ID>`) and returns original task criteria plus explicitly untrusted delivery evidence without precomputed verdicts or scenario labels.
+- `ptern handoff finish <RUN_ID>`: reads `{claim_receipt, decision, reason, evidence}` JSON from stdin (max 64 KiB, strict schema, non-blank `reason` and `evidence`, matching `run_id`) and submits it via `finish_handoff`. Failed deliveries allow only `failure_explained`. Rejected candidates also archive cleanly with exit code `0`. If a run is already resolved without ACK (`ack_pending`), the CLI reports `ack_pending_verify_only` (`verify_ack_only: true`) and refuses re-review.
+
+### Output Fields, Diagnostics, and Exit Codes
+
+Every `ptern handoff` response is a single JSON object that separates four independent status fields without inferring unknown values:
+
+- `delivery_outcome`: `success`, `failure`, or `unknown`
+- `notification_status`: `accepted`, `rejected`, `uncertain`, or `unknown` (kept `unknown` when a receipt is missing or not part of the operation report, such as `finish`)
+- `review_status`: `not_started`, `awaiting_review`, `awaiting_explanation`, `review_claimed`, `explanation_claimed`, `accepted`, `rejected`, `failure_explained`, `resolved`, `inconsistent`, or `unknown`
+- `ack_status`: `not_recorded`, `pending_verify_only`, `recorded`, `inconsistent`, or `unknown`
+
+Failures report fixed short `diagnostic_code` values and never echo raw user input, environment values, executable paths, full local paths, or underlying error text.
+
+- Exit `0`: operation succeeded (including archiving a `rejected` candidate or `failure_explained` run).
+- Exit `1`: origin, run-state, protocol, or host failure (including preflight policy denial and post-delivery non-accepted notifications).
+- Exit `2`: invalid CLI usage, invalid arguments/run ID, or malformed/mismatched stdin (zero writes).
+
+### Tool-Drift Boundary Behavior
+
+For `start`, real host sending remains closed and PairTern does not implement a tool updater. Two host-launch boundaries are enforced and covered by offline tests using injected transport doubles (`pairtern::trusted::start_with_transport`):
+
+1. **Pre-start policy denial (`Preflight`)**: exits `1` with `diagnostic_code = "start_preflight_blocked"`, performs zero run writes under `.pairtern/`, and never echoes executable paths or raw diagnostics.
+2. **Post-delivery `LaunchBlocked`**: exits `1` with `diagnostic_code = "notification_rejected"` and `notification_reason_code = "launch_blocked"`, preserving `run_id`, delivery records, and the rejected `receipt.json`. Repeating `ptern handoff inspect <RUN_ID>` invokes no additional transport calls, keeps `receipt.json` bytes unchanged, emits no automatic retry instructions, and never echoes executable paths or raw diagnostics.
+
+### CLI Workflow Example (`ptern handoff`)
+
+```powershell
+$env:CODEX_THREAD_ID = "11111111-2222-4333-8444-555555555555"
+
+# Real host sending is currently disabled by policy: this exits 1 with zero writes.
+ptern handoff start correct
+
+# For an existing handoff run under cwd/.pairtern/:
+ptern handoff inspect <RUN_ID>
+
+# Claim once and pass the emitted claim_receipt verbatim via stdin:
+$claim = ptern handoff claim <RUN_ID> | ConvertFrom-Json
+$claim.claim_receipt | ConvertTo-Json -Compress | ptern handoff evidence <RUN_ID>
+
+# Submit an independent external review decision via stdin:
+@{
+  claim_receipt = $claim.claim_receipt
+  decision = "accepted"
+  reason = "All five leap-year checks matched the original criteria."
+  evidence = "Verified 2023, 2024, 1900, 2000, and 2100 against Gregorian rules."
+} | ConvertTo-Json -Depth 5 -Compress | ptern handoff finish <RUN_ID>
+```
 
 ## Public Library API
 
@@ -128,7 +186,7 @@ Future host adapters can integrate cleanly with this library without modifying c
 
 ## Scope and Limitations
 
-- **Library core only**: no CLI commands or host runtime integrations are included.
-- **Mock host only**: only the deterministic in-process `MockHost` implementation is provided.
-- **Offline and self-contained**: performs no external process spawning, shell execution, network I/O, Git operations, or credential handling.
-- **No automatic recovery**. Reading notification state never retries delivery. At-most-once host invocation does not guarantee delivery across crashes or protect against malicious filesystem changes.
+- **Simulation and library core**: `ptern handoff` exposes `start`, `inspect`, `claim`, `evidence`, and `finish` on top of the library core. `start` calls the Windows native entry point whose real host sending remains disabled by policy (preflight rejects with exit `1` and zero writes; non-Windows is rejected without falling back to `MockHost`). Offline tests inject transport doubles via `pairtern::trusted::start_with_transport`.
+- **No extra control paths or tool updater**: no resend, retry, recovery, unlock, auto-decision, or built-in tool updater commands are provided.
+- **Offline simulation**: performs no network I/O, Git operations, or credential handling.
+- **No automatic recovery**. Reading notification state (`inspect`) never retries delivery or alters `receipt.json`. At-most-once host invocation does not guarantee delivery across crashes or protect against malicious filesystem changes.

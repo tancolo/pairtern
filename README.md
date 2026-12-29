@@ -4,11 +4,15 @@ English · [简体中文](README.zh-CN.md)
 
 PairTern is a Windows-first tool for solo developers building a workflow where one AI assistant does the work and another independently reviews it in the original conversation.
 
-**Offline handoff**
+## Live development on Windows
+
+[Configure a real handoff](docs/live.md) to send a bounded task to Gemini and queue a notification to the originating Codex conversation. Review the proposal before applying changes. Use `pairtern handoff doctor` to check your setup.
+
+## Offline handoff
 
 Use the CLI for a rule-based simulation. To supply your own review decision, use the [Rust handoff API](docs/handoff.md) with the in-process mock host.
 
-Try the full handoff on Windows x64 with a built-in leap-year task. A simulated worker delivers a result, an independent rule-based reviewer checks it, and PairTern saves the decision before recording an acknowledgment (ACK). The simulation runs locally without an AI account. Live AI integrations and automatic handoff to a conversation are still planned.
+Try the full handoff on Windows x64 with a built-in leap-year task. A simulated worker delivers a result, an independent rule-based reviewer checks it, and PairTern saves the decision before recording an acknowledgment (ACK). The simulation runs locally without an AI account.
 
 ## Try a flawed delivery
 

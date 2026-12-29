@@ -4,9 +4,67 @@
 
 ## 概述
 
-PairTern 执行一次模拟任务并保存交付。绑定的来源会话独占认领运行，按原始标准检查证据并提交复核结论。PairTern 校验已保存的结论后再写入确认记录（ACK）。
+真实任务参见[真实开发交接](live.zh-CN.md)。Windows 上可用 `handoff doctor` 预检，通过 `handoff develop` 发送一次文本任务。模拟命令 `start` 单独保留。两种任务共用以下复核协议。绑定的来源会话独占认领运行，按原始标准检查证据并提交复核结论。PairTern 校验已保存的结论后再写入确认记录（ACK）。
 
-本指南仅描述 **Rust 库 API**；交接功能未作为可用 CLI 子命令暴露。
+本指南同时涵盖 **Rust 库 API** 与 **`ptern handoff` CLI 接口**（通过现有的 `pairtern.exe` 与 `ptern.cmd` 启动器调用）。模拟命令 `start` 在 Windows 下的真实宿主通知发送当前仍由策略**默认关闭**（启动前预检零写入拒绝），非 Windows 平台直接拒绝，且绝不回退到 `MockHost`。
+
+## CLI 接口（`ptern handoff`）
+
+所有交接 CLI 操作均以当前工作目录（`cwd`）作为 `.pairtern/` 根目录，严格从环境变量 `CODEX_THREAD_ID` 经 `pairtern::trusted::OriginBinding::resolve` 解析来源上下文（不支持参数覆盖或默认身份），并在标准输出返回**单个 JSON 对象**。
+
+### 子命令
+
+- `ptern handoff start <correct|flawed|failure>`：仅委托 Windows `pairtern::native::start`（非 Windows 直接拒绝，禁止回退到 `MockHost`）。当前真实发送未启用，启动前策略预检直接以退出码 `1` 拒绝且零写入。若交付已落盘但宿主通知未被接受（例如 `LaunchBlocked`），则保留 `run_id`、交付记录与回执状态并以退出码 `1` 返回。
+- `ptern handoff inspect <RUN_ID>`：通过 `inspect_handoff_notification` 只读核验持久化通知与运行状态，绝不重发。
+- `ptern handoff claim <RUN_ID>`：通过 `claim_handoff` 独占认领已交付运行；仅首次成功认领时输出 `claim_receipt`。
+- `ptern handoff evidence <RUN_ID>`：从 stdin 读取 `ClaimReceipt` JSON 对象（上限 64 KiB，严格类型反序列化，拒绝重复键、未知键与尾随数据，且凭证中的 `run_id` 必须与参数一致），返回原始任务标准与明确标记为不可信的交付证据，不含预计算答案或场景标签。
+- `ptern handoff finish <RUN_ID>`：从 stdin 读取 `{claim_receipt, decision, reason, evidence}` JSON 对象（上限 64 KiB，严格校验，拒绝空白理由或证据，且 `run_id` 必须一致），按 `ExternalReviewSubmission` 提交给 `finish_handoff`。失败交付仅允许 `failure_explained`；被拒绝的候选同样可以成功归档并返回退出码 `0`。若运行已裁决但缺失 ACK（`ack_pending`），仅报告待核查（`ack_pending_verify_only` / `verify_ack_only: true`），禁止重复复核。
+
+### 输出字段、诊断与退出码
+
+每次 `ptern handoff` 调用均输出单个 JSON 对象，严格区分以下四个独立状态维度，未知值绝不推断：
+
+- `delivery_outcome`：`success`、`failure` 或 `unknown`
+- `notification_status`：`accepted`、`rejected`、`uncertain` 或 `unknown`（当回执缺失或操作报告未包含通知回执时保持 `unknown`，例如 `finish`）
+- `review_status`：`not_started`、`awaiting_review`、`awaiting_explanation`、`review_claimed`、`explanation_claimed`、`accepted`、`rejected`、`failure_explained`、`resolved`、`inconsistent` 或 `unknown`
+- `ack_status`：`not_recorded`、`pending_verify_only`、`recorded`、`inconsistent` 或 `unknown`
+
+错误诊断仅输出固定短码 `diagnostic_code`，不回显原始输入、环境变量、可执行文件路径、完整本地路径或底层报错文本。
+
+- 退出码 `0`：操作成功（包含 `rejected` 候选与 `failure_explained` 归档）。
+- 退出码 `1`：身份、运行状态、协议或宿主错误（包含启动前策略拒绝与交付后通知未接受）。
+- 退出码 `2`：非法 CLI 用法、非法参数或运行号、畸形或凭证 `run_id` 不匹配的 stdin（零写入）。
+
+### 工具漂移边界行为
+
+模拟命令 `start` 的真实宿主发送继续保持关闭，PairTern 也不实现工具更新器。以下两类宿主启动边界已纳入规则与离线测试替身验收（测试通过 `pairtern::trusted::start_with_transport` 注入）：
+
+1. **启动前策略拒绝（`Preflight`）**：退出码 `1`，`diagnostic_code` 为 `"start_preflight_blocked"`，`.pairtern/` 下零运行写入，不回显可执行文件路径或原始诊断。
+2. **已交付后 `LaunchBlocked`**：退出码 `1`，`diagnostic_code` 为 `"notification_rejected"` 且 `notification_reason_code` 为 `"launch_blocked"`，完整保留 `run_id`、交付记录与拒绝回执 `receipt.json`。随后多次调用 `ptern handoff inspect <RUN_ID>` 仅做只读校验，不增加传输调用次数、`receipt.json` 字节完全不变、不给出自动重试指令，也不回显可执行文件路径或原始诊断。
+
+### CLI 使用示例（`ptern handoff`）
+
+```powershell
+$env:CODEX_THREAD_ID = "11111111-2222-4333-8444-555555555555"
+
+# 当前真实发送策略未启用：此命令以退出码 1 拒绝且零写入。
+ptern handoff start correct
+
+# 针对 cwd/.pairtern/ 下已有的交接运行：
+ptern handoff inspect <RUN_ID>
+
+# 独占认领一次，并将输出的 claim_receipt 原样通过 stdin 传入 evidence：
+$claim = ptern handoff claim <RUN_ID> | ConvertFrom-Json
+$claim.claim_receipt | ConvertTo-Json -Compress | ptern handoff evidence <RUN_ID>
+
+# 通过 stdin 提交独立外部复核结论：
+@{
+  claim_receipt = $claim.claim_receipt
+  decision = "accepted"
+  reason = "All five leap-year checks matched the original criteria."
+  evidence = "Verified 2023, 2024, 1900, 2000, and 2100 against Gregorian rules."
+} | ConvertTo-Json -Depth 5 -Compress | ptern handoff finish <RUN_ID>
+```
 
 ## 公共库 API
 
@@ -128,7 +186,7 @@ fn run_offline_handoff(store_root: &Path) -> Result<(), Box<dyn std::error::Erro
 
 ## 适用范围与当前限制
 
-- **仅限库核心**：不包含交接相关的 CLI 命令，也不包含真实宿主运行时接入。
-- **仅提供模拟宿主**：当前仅提供确定性的进程内 `MockHost` 实现。
-- **完全离线自包含**：不启动外部进程、不调用 shell、不联网、不执行 Git 操作，也不处理真实凭据。
-- **不自动恢复**。读取通知状态不会重发。宿主至多被调用一次，无法保证崩溃时消息必达，也无法防止文件系统被恶意修改。
+- **模拟命令与库核心**：`ptern handoff` 在库核心之上提供 `start`、`inspect`、`claim`、`evidence`、`finish` 五个子命令。其中 `start` 仅调用 Windows 原生入口，真实宿主通知发送当前仍由策略关闭（预检以退出码 `1` 零写入拒绝，非 Windows 直接拒绝且不回退到 `MockHost`）；离线测试通过 `pairtern::trusted::start_with_transport` 注入传输替身。
+- **无额外控制入口与工具更新器**：不提供重发、重试、自动恢复、解锁、自动裁决或内置工具更新器。
+- **离线模拟**：不联网、不执行 Git 操作，也不处理真实凭据。
+- **不自动恢复**。读取通知状态（`inspect`）绝不会重发通知或修改 `receipt.json`。宿主至多被调用一次，无法保证崩溃时消息必达，也无法防止文件系统被恶意修改。
