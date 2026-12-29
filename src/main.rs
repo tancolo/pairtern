@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod handoff_cli;
+
 use std::env;
 use std::process::ExitCode;
 
@@ -9,17 +11,24 @@ use pairtern::{
 };
 
 const HELP_TEXT: &str = "\
-PairTern Protocol & Offline Simulation CLI
+PairTern | Development handoff and offline simulation
 
 Usage:
   pairtern --help
   pairtern status <RUN_ID>
   pairtern pending
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
+  pairtern handoff doctor                Windows, check live prerequisites
+  pairtern handoff develop               Windows, one Gemini proposal from stdin
+  pairtern handoff start <correct|flawed|failure>
+  pairtern handoff inspect <RUN_ID>
+  pairtern handoff claim <RUN_ID>
+  pairtern handoff evidence <RUN_ID>
+  pairtern handoff finish <RUN_ID>
 
 Launcher:
   Place pairtern.exe and ptern.cmd in the same directory on PATH to invoke
-  either `pairtern` or `ptern`.
+  either `pairtern` or `ptern` (for example, `ptern handoff inspect <RUN_ID>`).
 
 Read-only commands (never create or modify files or directories):
   --help, -h         Show this help message
@@ -32,15 +41,34 @@ Offline simulation command (writes local .pairtern/ under cwd):
                      Scenarios: correct, flawed, failure
                      Optional --stop-after stages: delivery, claim, resolution
 
+Handoff operations (single JSON output; require CODEX_THREAD_ID):
+  handoff doctor     Check the live profile, account and subscription without sending a task
+  handoff develop    Send one UTF-8 prompt (up to 32 KiB on stdin) and queue a notification
+                     Review the untrusted proposal separately before applying changes
+  handoff start <SCENARIO>
+                     Start a handoff run via the Windows native boundary
+                     (simulation only, host sending disabled for start)
+  handoff inspect <RUN_ID>
+                     Read-only verification of handoff notification and run state
+  handoff claim <RUN_ID>
+                     Exclusively claim a delivered run and emit claim_receipt once
+  handoff evidence <RUN_ID>
+                     Read ClaimReceipt JSON from stdin (max 64 KiB) and return
+                     original task criteria plus untrusted delivery evidence
+  handoff finish <RUN_ID>
+                     Read {claim_receipt,decision,reason,evidence} JSON from stdin
+                     (max 64 KiB), record resolution, verify, and record ACK
+
 Store:
   Read-only queries inspect local .pairtern/runs/<run_id>/ under the current
   working directory. `simulate` writes .pairtern/runs/<run_id>/ and
   .pairtern/artifacts/<run_id>/result.json under the current working directory.
+  `handoff` also uses local .pairtern/ under the current working directory.
 
 Exit codes:
-  0  Command succeeded with healthy state (or expected --stop-after pause)
-  1  Run not found, inconsistent/corrupt state, verification/protocol failure, or I/O error
-  2  Invalid CLI usage, invalid arguments, or invalid run identifier (zero writes)
+  0  Operation succeeded with healthy state (or expected --stop-after pause)
+  1  Origin/run/host failure, inconsistent/corrupt state, verification/protocol failure, or I/O error
+  2  Invalid CLI usage, invalid arguments, invalid run identifier, or invalid stdin (zero writes)
 ";
 
 const SIMULATE_USAGE: &str =
@@ -86,6 +114,7 @@ fn run_cli() -> ExitCode {
             ExitCode::from(2)
         }
         ["simulate", rest @ ..] => handle_simulate(rest),
+        ["handoff", rest @ ..] => handoff_cli::handle_handoff(rest),
         [] => {
             eprintln!("Error: missing command. Run `pairtern --help` for usage.");
             ExitCode::from(2)

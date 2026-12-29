@@ -365,6 +365,10 @@ pub fn artifact_path(base_path: &Path, run_id: &RunId) -> PathBuf {
 }
 
 pub fn generate_unique_run_id() -> Result<RunId, SimulationError> {
+    generate_run_id("sim")
+}
+
+pub(crate) fn generate_run_id(prefix: &str) -> Result<RunId, SimulationError> {
     let seq = RUN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let (unix_secs, nanos) = match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -386,7 +390,7 @@ pub fn generate_unique_run_id() -> Result<RunId, SimulationError> {
     for &byte in &hash[..4] {
         let _ = write!(suffix, "{byte:02x}");
     }
-    let candidate = format!("sim-{compact_utc}-p{pid}-{seq:04}-{suffix}");
+    let candidate = format!("{prefix}-{compact_utc}-p{pid}-{seq:04}-{suffix}");
     Ok(RunId::new(candidate)?)
 }
 

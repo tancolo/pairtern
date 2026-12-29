@@ -1,9 +1,9 @@
+use crate::start_handoff;
 use crate::{
     EventId, HandoffError, HandoffStartOptions, HandoffStartReport, HostContext,
     HostDispatchResult, HostError, MessageId, NotificationEvent, NotificationHost,
     NotificationReceiptState, RunId, SafeReasonCode, SessionUuid, TaskId,
     build_safe_notification_message, generate_unique_run_id, inspect_handoff_notification,
-    start_handoff,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -157,6 +157,23 @@ pub fn start_with_transport(
         Some(id) => id,
         None => generate_unique_run_id().map_err(|e| StartError::Core(e.into()))?,
     };
+    with_bound_transport(base, origin, run.clone(), send, |host| {
+        start_handoff(
+            base,
+            origin.context(),
+            HandoffStartOptions::with_run_id(options.scenario, run),
+            host,
+        )
+    })
+}
+
+pub(crate) fn with_bound_transport(
+    base: &Path,
+    origin: &OriginBinding,
+    run: RunId,
+    send: impl FnOnce(VerifiedQueueRequest) -> TransportObservation,
+    start: impl FnOnce(&dyn NotificationHost) -> Result<HandoffStartReport, HandoffError>,
+) -> Result<HandoffStartReport, StartError> {
     let host = InitialHost {
         base,
         origin: origin.context(),
@@ -166,13 +183,7 @@ pub fn start_with_transport(
         })),
         integrity_failure: AtomicBool::new(false),
     };
-    let result = start_handoff(
-        base,
-        origin.context(),
-        HandoffStartOptions::with_run_id(options.scenario, run.clone()),
-        &host,
-    )
-    .map_err(StartError::Core)?;
+    let result = start(&host).map_err(StartError::Core)?;
     if host.integrity_failure.load(Ordering::Acquire) || !result.notification_dispatched {
         return Err(StartError::Integrity(run));
     }

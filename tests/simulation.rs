@@ -277,7 +277,7 @@ fn cli_simulate_flawed_rejects_with_century_evidence_and_completes() {
             assert!(candidate.self_reported_passed);
             assert_eq!(candidate.tested_years, vec![2023, 2024]);
         }
-        ArtifactPayload::ExecutionFailure(_) => panic!("flawed scenario must deliver candidate"),
+        _ => panic!("flawed scenario must deliver candidate"),
     }
 
     // Check resolution.json archives verifiable evidence.

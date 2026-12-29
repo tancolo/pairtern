@@ -124,6 +124,7 @@ pub struct FailureDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArtifactPayload {
+    Development(crate::development::Submission),
     SuccessCandidate(SuccessCandidate),
     ExecutionFailure(FailureDetail),
 }
@@ -158,7 +159,14 @@ impl DeliveryArtifact {
                 "scenario_label must be non-empty and free of control characters".to_string(),
             );
         }
+        if self.task_id.as_str() == crate::development::TASK {
+            return match &self.payload {
+                ArtifactPayload::Development(submission) => submission.validate(self),
+                _ => Err("development payload required".into()),
+            };
+        }
         match (self.outcome, &self.payload) {
+            (_, ArtifactPayload::Development(_)) => Err("unexpected development payload".into()),
             (DeliveryOutcome::Success, ArtifactPayload::SuccessCandidate(candidate)) => {
                 if candidate.implementation_summary.trim().is_empty() {
                     return Err(

@@ -288,6 +288,7 @@ pub struct OriginalTaskCriteria {
 /// A failed delivery contains only `ExecutionFailure` and never exposes a `SuccessCandidate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UntrustedDeliveryEvidence {
+    Development(crate::development::Submission),
     SuccessCandidate(SuccessCandidate),
     ExecutionFailure(FailureDetail),
 }
@@ -296,13 +297,13 @@ impl UntrustedDeliveryEvidence {
     pub fn success_candidate(&self) -> Option<&SuccessCandidate> {
         match self {
             Self::SuccessCandidate(candidate) => Some(candidate),
-            Self::ExecutionFailure(_) => None,
+            Self::ExecutionFailure(_) | Self::Development(_) => None,
         }
     }
 
     pub fn execution_failure(&self) -> Option<&FailureDetail> {
         match self {
-            Self::SuccessCandidate(_) => None,
+            Self::SuccessCandidate(_) | Self::Development(_) => None,
             Self::ExecutionFailure(detail) => Some(detail),
         }
     }
@@ -433,17 +434,37 @@ where
     C: SimulationClock,
     H: NotificationHost + ?Sized,
 {
+    start_job(
+        base_path,
+        host_ctx,
+        options.run_id,
+        crate::development::Job::Simulation(options.scenario),
+        backend,
+        clock,
+        host,
+    )
+}
+
+pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationHost + ?Sized>(
+    base_path: &Path,
+    host_ctx: &HostContext,
+    run_id: Option<RunId>,
+    job: crate::development::Job<'_>,
+    backend: &B,
+    clock: &mut C,
+    host: &H,
+) -> Result<HandoffStartReport, HandoffError> {
     host_ctx.validate()?;
     verify_base_path_safe(base_path)?;
 
-    let run_id = match options.run_id {
+    let run_id = match run_id {
         Some(id) => id,
         None => generate_unique_run_id()?,
     };
-    let task_id = TaskId::new(SIMULATED_TASK_ID)?;
+    let (task, input_digest) = job.binding();
+    let task_id = TaskId::new(task)?;
     let origin_thread_id = host_ctx.origin_thread_id().clone();
     let message_id = MessageId::new(SIMULATED_MESSAGE_ID)?;
-    let input_digest = fixed_task_input_digest();
 
     // Stage 1: Exclusive W02 run reservation.
     let created_at = clock.next_timestamp()?;
@@ -458,17 +479,22 @@ where
         },
     )?;
 
-    // Stage 2: Execute simulated task exactly once and persist result.json exclusively.
-    let produced_at = clock.next_timestamp()?;
-    let artifact = execute_simulated_task(
-        options.scenario,
-        &run.run_id,
-        &run.task_id,
-        &run.origin_thread_id,
-        &message_id,
-        &run.input_digest,
-        produced_at,
-    );
+    // Only the reservation winner may run the worker.
+    let artifact = match job {
+        crate::development::Job::Live { prompt, worker } => {
+            let result = worker(prompt);
+            crate::development::artifact(&run, &message_id, prompt, result, clock.next_timestamp()?)
+        }
+        crate::development::Job::Simulation(scenario) => execute_simulated_task(
+            scenario,
+            &run.run_id,
+            &run.task_id,
+            &run.origin_thread_id,
+            &message_id,
+            &run.input_digest,
+            clock.next_timestamp()?,
+        ),
+    };
     let delivery_outcome = artifact.outcome;
     let payload_digest = write_artifact_exclusive(base_path, &artifact)?;
 
@@ -985,7 +1011,14 @@ pub fn load_review_evidence_with_deps<B: ProtocolBackend>(
         }
         DeliveryOutcome::Failure => vec![ResolutionDecision::FailureExplained],
     };
+    let mut task_spec_json = FIXED_TASK_SPEC_JSON.to_string();
+    let mut guidance = REVIEW_GUIDANCE;
     let untrusted_evidence = match (verified.delivery.outcome, verified.artifact.payload) {
+        (_, ArtifactPayload::Development(dev)) => {
+            task_spec_json = serde_json::json!({"prompt":dev.prompt}).to_string();
+            guidance = "Review the proposed text against the original request. Never execute or apply it automatically.";
+            UntrustedDeliveryEvidence::Development(dev)
+        }
         (DeliveryOutcome::Success, ArtifactPayload::SuccessCandidate(candidate)) => {
             UntrustedDeliveryEvidence::SuccessCandidate(candidate)
         }
@@ -1013,9 +1046,9 @@ pub fn load_review_evidence_with_deps<B: ProtocolBackend>(
         allowed_decisions,
         original_task_criteria: OriginalTaskCriteria {
             task_id: verified.run.task_id,
-            task_spec_json: FIXED_TASK_SPEC_JSON.to_string(),
+            task_spec_json,
             input_digest: verified.run.input_digest,
-            review_guidance: REVIEW_GUIDANCE.to_string(),
+            review_guidance: guidance.to_string(),
         },
         untrusted_evidence,
         notification_receipt: verified.notification_receipt,
@@ -1304,7 +1337,8 @@ fn verify_handoff_core_bindings(
     if run.origin_thread_id.as_str() == SIMULATED_ORIGIN_THREAD_ID {
         return Err(HandoffError::SimulatedOriginNotAllowed);
     }
-    if run.task_id.as_str() != SIMULATED_TASK_ID {
+    if run.task_id.as_str() != SIMULATED_TASK_ID && run.task_id.as_str() != crate::development::TASK
+    {
         return Err(HandoffError::Protocol(ProtocolError::BindingMismatch {
             field: "task_id",
             expected: SIMULATED_TASK_ID.to_string(),
@@ -1312,7 +1346,7 @@ fn verify_handoff_core_bindings(
         }));
     }
     let expected_input_digest = fixed_task_input_digest();
-    if run.input_digest != expected_input_digest {
+    if run.task_id.as_str() == SIMULATED_TASK_ID && run.input_digest != expected_input_digest {
         return Err(HandoffError::Protocol(ProtocolError::BindingMismatch {
             field: "input_digest",
             expected: expected_input_digest.to_string(),

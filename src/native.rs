@@ -59,9 +59,12 @@ impl TrustedLaunchPolicy<'_> {
     }
 }
 
-struct NativeTransport(TrustedLaunchPolicy<'static>);
+#[path = "live.rs"]
+mod live;
+pub use live::{develop, doctor};
+struct NativeTransport<'a>(TrustedLaunchPolicy<'a>);
 
-impl NativeTransport {
+impl NativeTransport<'_> {
     fn send(self, request: VerifiedQueueRequest) -> Observation {
         let policy = self.0;
         let Some(_lock) = policy.verify() else {
