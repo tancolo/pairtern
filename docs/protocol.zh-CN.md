@@ -145,6 +145,10 @@ PairTern 仅作为**单一二进制文件**（`pairtern.exe`）交付，**不提
 
 每项只含 `run_id`、`state`、`verify_ack_only` 和 `issue_count`。若 `verify_ack_only` 为真，说明裁决已保存，只核查 ACK，禁止重新复核。存在不一致条目时，`has_inconsistent` 为真，退出码为 1，其他条目仍保留。目录或存储查询失败时，退出码为 1，输出仅含 `error` 字段，值为 `cwd_unavailable` 或 `pending_unavailable`。条目名须当作不可信数据处理，列表本身不授予认领权限。
 
+在 Rust 库 API 中，`PendingReport::total_issue_count(&self) -> usize` 用于汇总所有待处理条目的问题总数，且无论条目状态或标志如何，重复的问题消息均分别计数。该 Rust 方法独立于 `pairtern pending --json` 中保持不变的单条目 `issue_count` 字段，也不会改变 `pairtern pending --summary` 或任何 CLI 输出。
+
+同样在 Rust 库 API 中，`PendingReport::entries_with_issues(&self) -> usize` 统计 `issues` 非空的待处理条目数，无论存在重复问题消息、条目状态、标志或重复 `run_key`，每个受影响条目均只计数一次。与累加全部问题消息总数的 `total_issue_count` 不同，`entries_with_issues` 仅反映受影响的条目数，且 `pairtern pending --summary` 及其他 CLI 输出均保持不变。
+
 W02 不提供 `claim`、`finish` 或任何写入子命令。
 
 ### 缺失目录与错误行为

@@ -145,6 +145,10 @@ Supported commands (all strictly read-only; never create or modify directories o
 
 Each entry contains only `run_id`, `state`, `verify_ack_only` and `issue_count`. A true `verify_ack_only` means the decision already exists. Check the ACK without reviewing again. An inconsistent entry sets `has_inconsistent` to true and returns exit code 1 while preserving the other entries. If the directory or store cannot be read, the command returns exit code 1 and a single `error` field containing `cwd_unavailable` or `pending_unavailable`. Treat entry names as untrusted data. A listing never grants permission to claim a run.
 
+In the Rust library API, `PendingReport::total_issue_count(&self) -> usize` sums the issue counts across all pending entries, counting repeated issue messages separately regardless of entry state or flags. This helper is distinct from the unchanged per-entry `issue_count` field in `pairtern pending --json` and does not alter `pairtern pending --summary` or any CLI output.
+
+Also in the Rust library API, `PendingReport::entries_with_issues(&self) -> usize` counts how many pending entries have a nonempty `issues` list, counting each affected entry at most once regardless of duplicate messages, entry state, flags, or repeated `run_key` values. Unlike `total_issue_count`, which sums all issue messages across entries, `entries_with_issues` reports the affected entry count, and `pairtern pending --summary` and all other CLI outputs remain unchanged.
+
 No `claim`, `finish`, or write subcommands exist in W02.
 
 ### Missing Store and Error Behavior

@@ -38,6 +38,24 @@ impl PendingReport {
         }
         counts
     }
+
+    /// Returns the total number of issues across all pending entries.
+    ///
+    /// Repeated issue messages are counted separately regardless of entry state or flags.
+    pub fn total_issue_count(&self) -> usize {
+        self.entries.iter().map(|entry| entry.issues.len()).sum()
+    }
+
+    /// Returns the number of pending entries that have at least one issue.
+    ///
+    /// Each entry with nonempty `issues` is counted once regardless of duplicate
+    /// messages, entry state, flags, or repeated `run_key` values.
+    pub fn entries_with_issues(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.issues.is_empty())
+            .count()
+    }
 }
 
 pub fn query_status(base_path: &Path, run_id: &RunId) -> Result<RunStatus, ProtocolError> {
