@@ -33,6 +33,7 @@ For an offline machine, provide a populated Cargo cache or configure a local dep
 Stop at the first failure. Run both profiles to check the optimized binary as well as the debug build.
 
 ```powershell
+$env:PAIRTERN_RUSTFMT = (rustup which rustfmt)
 cargo fmt --all -- --check
 cargo build --frozen
 cargo clippy --frozen --all-targets -- -D warnings
@@ -42,7 +43,7 @@ cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-Each profile runs **82 tests** (5 unit tests and 22 protocol, 25 simulation and 30 handoff integration tests). Run `cargo test --frozen --test handoff` for the [handoff API](handoff.md) alone. These tests cover competing claims, receipt conflicts, interrupted runs and changes before ACK. They use isolated workspaces and require no AI account.
+Run `cargo test --frozen --test handoff` for the [handoff API](handoff.md) alone. These tests cover competing claims, receipt conflicts, interrupted runs and changes before ACK. They use isolated workspaces and require no AI account.
 
 ## Use both command names
 
@@ -97,3 +98,38 @@ Among CLI commands, only `simulate` writes local data. It saves protocol records
 ## Local data
 
 Use synthetic fixtures. Keep binaries, local records, credentials, subscription settings, private paths, session logs, and other repositories’ data out of version control.
+
+## Offline format verification
+
+`pairtern verify format` runs an offline Rust formatter adapter for one isolated Rust UTF-8 source passed on `stdin` and writes one JSON object to `stdout`. It never writes or applies source files.
+
+### Environment trust
+
+The host must pin a trusted `rustfmt` executable via `PAIRTERN_RUSTFMT` as an absolute path to a file and invoke the command in a trusted isolated working directory containing the host `rustfmt.toml`. Missing, empty, relative, or unavailable `PAIRTERN_RUSTFMT` values fail with exit code `1`. PairTern spawns `PAIRTERN_RUSTFMT` directly through `std::process::Command` with fixed flags (`--edition 2024 --color never`) using piped `stdin`/`stdout`/`stderr` and never uses a shell, network, or Git.
+
+### JSON contract
+
+Request on `stdin` (strictly named JSON object with exact string fields, in either key order with optional JSON whitespace; no paths or commands):
+
+```json
+{"source":"fn example() {}\n","sha256":"<64 lowercase hex SHA-256 of exact source bytes>"}
+```
+
+- `source`: nonempty UTF-8 Rust source string without NUL bytes.
+- `sha256`: 64 lowercase hexadecimal character string matching the exact `source` bytes.
+- Rejected with exit code `2` (empty `stdout`, safe `stderr`, before resolving or executing `rustfmt`): non-object JSON values (including positional arrays such as `["<source>","<sha256>"]` even with a matching hash), duplicate keys, unknown or missing fields, wrong value types, trailing data, and invalid JSON.
+
+Response on `stdout` (exit code `0`):
+
+```json
+{"status":"clean","source":"fn example() {}\n","before":"<hex>","after":"<hex>"}
+```
+
+- `status`: `"clean"` when formatted output matches the input bytes, or `"fixed"` when formatting changed the source and passed fixed-point re-formatting verification.
+- `before` and `after`: lowercase 64-character hex SHA-256 digests of the input and result bytes.
+
+### Limits, exit codes, and review boundary
+
+- `stdin` is bounded to 64 KiB; formatter `stdout` (256 KiB), `stderr` (64 KiB), and runtime (5 seconds per run, with kill and reap on timeout) are strictly bounded with concurrent pipe I/O to avoid pipe deadlocks.
+- Exit codes: `0` on success, `2` on invalid usage, malformed or non-object JSON, schema/type/duplicate-key errors, hash mismatch, or input limits (failing closed before resolving or spawning `PAIRTERN_RUSTFMT`), `1` on environment, tool, timeout, parse, fixed-point, or I/O failure. Failure `stdout` is empty and `stderr` is short and safe, never echoing source text or input fields.
+- Review boundary: `verify format` only checks or produces a candidate source string. Scope checks, snapshots, human review, applying changes, and final build/test runs remain external. Run `cargo test --frozen --test formatting` with `PAIRTERN_RUSTFMT` set by the test harness to exercise the integration suite.

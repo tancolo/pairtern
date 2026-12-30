@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod formatting;
 mod handoff_cli;
 
 use std::env;
@@ -28,6 +29,7 @@ Usage:
   pairtern handoff claim <RUN_ID>
   pairtern handoff evidence <RUN_ID>
   pairtern handoff finish <RUN_ID>
+  pairtern verify format                 Offline Rust format check/candidate via stdin JSON
 
 Launcher:
   Place pairtern.exe and ptern.cmd in the same directory on PATH to invoke
@@ -62,6 +64,10 @@ Handoff operations (single JSON output; pack is offline, others require CODEX_TH
   handoff finish <RUN_ID>
                      Read {claim_receipt,decision,reason,evidence} JSON from stdin
                      (max 64 KiB), record resolution, verify, and record ACK
+
+Verification commands (offline, single JSON output, zero source writes):
+  verify format      Format one Rust UTF-8 source from stdin JSON (max 64 KiB)
+                     using pinned PAIRTERN_RUSTFMT without modifying files
 
 Store:
   Read-only queries inspect local .pairtern/runs/<run_id>/ under the current
@@ -121,6 +127,12 @@ fn run_cli() -> ExitCode {
         }
         ["simulate", rest @ ..] => handle_simulate(rest),
         ["handoff", rest @ ..] => handoff_cli::handle_handoff(rest),
+        ["verify", "format"] => formatting::handle_verify_format(),
+        ["verify"] | ["verify", ..] => {
+            eprintln!("Error: `verify` requires exactly `format` with no extra arguments.");
+            eprintln!("Usage: pairtern verify format");
+            ExitCode::from(2)
+        }
         [] => {
             eprintln!("Error: missing command. Run `pairtern --help` for usage.");
             ExitCode::from(2)

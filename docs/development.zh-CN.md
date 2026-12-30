@@ -33,6 +33,7 @@ cargo fetch --locked
 每一步成功后再继续。同时验证调试版和优化后的发布版。
 
 ```powershell
+$env:PAIRTERN_RUSTFMT = (rustup which rustfmt)
 cargo fmt --all -- --check
 cargo build --frozen
 cargo clippy --frozen --all-targets -- -D warnings
@@ -42,7 +43,7 @@ cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-每种构建模式运行 **82 项测试**，包括 5 项单元测试，以及协议 22 项、模拟 25 项、交接 30 项集成测试。可用 `cargo test --frozen --test handoff` 单独运行[交接 API](handoff.zh-CN.md) 集成测试。测试覆盖并发认领、回执冲突、运行中断和 ACK 前记录被改动等情况，使用隔离工作区，无需 AI 账号。
+可用 `cargo test --frozen --test handoff` 单独运行[交接 API](handoff.zh-CN.md) 集成测试。测试覆盖并发认领、回执冲突、运行中断和 ACK 前记录被改动等情况，使用隔离工作区，无需 AI 账号。
 
 ## 使用两个命令名
 
@@ -97,3 +98,38 @@ $demo.FullName
 ## 本地数据
 
 示例和测试使用自制数据。可执行文件、本地运行记录、凭据、订阅设置、个人路径、会话日志及其他仓库的资料均应留在版本控制之外。
+
+## 离线格式校验
+
+`pairtern verify format` 提供离线 Rust 格式化适配器，从 `stdin` 读取单份隔离的 Rust UTF-8 源码，并在 `stdout` 输出单个 JSON 对象。该命令不写入、也不自动应用任何源码文件。
+
+### 环境信任要求
+
+宿主机必须通过 `PAIRTERN_RUSTFMT` 固定可信 `rustfmt` 可执行文件的绝对路径，并在包含宿主机 `rustfmt.toml` 的可信隔离工作目录中运行。若 `PAIRTERN_RUSTFMT` 缺失、为空、为相对路径或不可用，命令返回退出码 `1`。PairTern 直接通过 `std::process::Command` 以固定参数（`--edition 2024 --color never`）和管道 `stdin`/`stdout`/`stderr` 调用该程序，不使用 Shell、网络或 Git。
+
+### JSON 协议
+
+`stdin` 请求（严格命名的 JSON 对象，仅允许这两个字符串字段，键顺序不限且允许标准 JSON 空白；禁止路径或命令）：
+
+```json
+{"source":"fn example() {}\n","sha256":"<与源码精确字节匹配的 64 位小写十六进制 SHA-256>"}
+```
+
+- `source`：非空 UTF-8 Rust 源码字符串，禁止包含 NUL 字节。
+- `sha256`：64 位小写十六进制字符串，必须与 `source` 精确字节的 SHA-256 一致。
+- 以下输入均在解析或执行 `rustfmt` 之前拒绝，返回退出码 `2`（`stdout` 为空且 `stderr` 安全）：非对象 JSON 值（包括位置数组 `["<source>","<sha256>"]`，即使哈希匹配）、重复键、未知字段或缺失字段、字段值类型错误、尾随多余数据以及非法 JSON。
+
+`stdout` 响应（退出码 `0`）：
+
+```json
+{"status":"clean","source":"fn example() {}\n","before":"<hex>","after":"<hex>"}
+```
+
+- `status`：格式化输出与输入字节完全一致时为 `"clean"`；发生变化且通过二次不动点复检时为 `"fixed"`。
+- `before` 与 `after`：输入源码与输出结果字节的 64 位小写十六进制 SHA-256 摘要。
+
+### 限制、退出码与审查边界
+
+- `stdin` 上限为 64 KiB；格式化器的 `stdout`（256 KiB）、`stderr`（64 KiB）和单次运行时长（5 秒，超时终止并回收子进程）均受严格限制，并通过并发管道读写避免死锁。
+- 退出码：`0` 表示成功；`2` 表示用法错误、非法或非对象 JSON、字段结构/类型/重复键错误、哈希不匹配或超出输入限制（在解析或启动 `PAIRTERN_RUSTFMT` 之前快速拒绝）；`1` 表示环境、工具、超时、语法解析、不动点校验或 I/O 失败。失败时 `stdout` 为空且 `stderr` 简短安全，绝不回显源码内容或输入字段。
+- 审查边界：`verify format` 仅检查或返回格式化候选文本。范围核对、快照、人工审查、变更应用及最终构建测试均由外部流程负责。在测试环境设置好 `PAIRTERN_RUSTFMT` 后，可运行 `cargo test --frozen --test formatting` 验证集成测试。
