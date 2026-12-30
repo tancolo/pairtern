@@ -133,3 +133,43 @@ Response on `stdout` (exit code `0`):
 - `stdin` is bounded to 64 KiB; formatter `stdout` (256 KiB), `stderr` (64 KiB), and runtime (5 seconds per run, with kill and reap on timeout) are strictly bounded with concurrent pipe I/O to avoid pipe deadlocks.
 - Exit codes: `0` on success, `2` on invalid usage, malformed or non-object JSON, schema/type/duplicate-key errors, hash mismatch, or input limits (failing closed before resolving or spawning `PAIRTERN_RUSTFMT`), `1` on environment, tool, timeout, parse, fixed-point, or I/O failure. Failure `stdout` is empty and `stderr` is short and safe, never echoing source text or input fields.
 - Review boundary: `verify format` only checks or produces a candidate source string. Scope checks, snapshots, human review, applying changes, and final build/test runs remain external. Run `cargo test --frozen --test formatting` with `PAIRTERN_RUSTFMT` set by the test harness to exercise the integration suite.
+
+## Offline AGY execution assessment
+
+`pairtern::execution` provides a pure offline Rust library module (`assess`, `CapturedTurn`, and `prepare_success_notification_intent`) for verifying host-collected AGY execution evidence and preparing an in-memory `NotificationIntentRecord` for validated success runs. Run `cargo test --frozen --test execution` to exercise its integration suite.
+
+### Caller trust boundaries
+
+The trusted host is responsible for collecting and supplying exact, independent execution facts in `Evidence`:
+
+- Expected `task` and `origin`, plus pinned AGY `session` (canonical lowercase non-nil UUID validated via `SessionUuid`), `model`, and `cwd`.
+- Captured AGY NDJSON stream (`init` with exact `model`, `cwd`, and `permission_mode == "request-review"`, zero or more `step_update`, and one terminal `result` with `status == "SUCCESS"` and a nonblank string `response`), without enumerating provider tool names, tasks, or languages.
+- Observed host process facts (`exit_code`, `timed_out`, `cancelled`, `stderr_anomaly`), approved exact safe repo-relative slash path scope (`allowed`), observed changed paths (`changed`), and independent check names and exit codes (`required`, `checks`).
+
+PairTern verifies these bindings, path safety/scope, independent check results, and NDJSON lifecycle integrity purely offline. It never infers check or scope evidence from model text or shell output, allows repaired intermediate command failures when independent host checks pass, and never echoes model content in errors.
+
+### Limitations
+
+- `assess(...) -> Ok(())` means **only** that the execution is ready for independent review. It does not approve, merge, or auto-apply changes.
+- `prepare_success_notification_intent(...)` validates `RunRecord`, `DeliveryRecord` (`DeliveryOutcome::Success` only), `HostContext` origin binding, and `Evidence`, and constructs an in-memory `NotificationIntentRecord` via `NotificationIntentRecord::new`. It performs no disk persistence, queuing, or host notification dispatch.
+- Native permission enforcement, sandboxing, command execution, and proposal-only live CLI behavior remain with the CLI and trusted host. No shell, filesystem, network, or Git I/O occurs inside `pairtern::execution`.
+
+## Opt-in one-turn AGY worktree capture (Windows)
+
+`pairtern::native::capture_agy(exe, sha512, cwd, prompt, timeout_secs)` provides an explicit, opt-in Windows library execution path for a single AGY worktree turn. It is strictly separate from the unchanged proposal-only live CLI (`develop` and `doctor`), adds no CLI flags or binaries, and never queues jobs, auto-sends notifications, or invokes Git or network tools.
+
+### Two-phase workflow
+
+1. **Phase 1 — Capture (`pairtern::native::capture_agy`)**: The trusted host passes an already-approved absolute pinned `agy.exe` path, its 128-character lowercase SHA-512 digest, an approved existing absolute worktree `cwd`, one bounded nonblank prompt, and a timeout in `1..=2700` seconds. PairTern validates trusted paths (rejecting relative segments, symlinks, junctions, and reparse points), holds a read-only (`FILE_SHARE_READ`) file handle to `agy.exe` through launch after verifying its SHA-512 digest, and spawns directly without a shell using fixed model `gemini-4-neon-high`, `--no-server --sandbox --disable-slash-commands --settings <JSON> --model gemini-4-neon-high --print-timeout 0 --input-format stream-json --output-format stream-json`, workspace settings (`useG1Credits: false`, `modelProvider: ""`, `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`, `disableSlashCommands: true`, `permissions.deny: ["read_url(*)","execute_url(*)","mcp(*)","download_url(*)"]`, with no approval bypass), a clean allowlisted environment (no ambient secret passthrough), and exactly one newline-delimited JSON user event on `stdin` followed by EOF. It returns the exact captured NDJSON transcript only after bounded concurrent pipe I/O, exit code `0`, no stderr anomalies (`AGY_ERROR`, `denied`, `timeout`, `failure`, etc.), and shared H3 strict stream validation bound to the canonical non-nil session UUID from `init` (requiring exact `model`, exact `cwd`, `permission_mode == "request-review"`, and a nonblank string `result.response`).
+2. **Phase 2 — Independent assessment and notification intent bridge (`pairtern::execution::CapturedTurn`)**: After capture succeeds, the trusted host independently inspects the worktree to collect observed `changed` paths and runs independent verification commands (`checks`). The host then binds the exact captured stream and `init` session via `CapturedTurn::parse(model, cwd, &ndjson)` and connects it to `Evidence`, `assess`, and `prepare_success_notification_intent`. Neither `capture_agy` nor `CapturedTurn` fabricates checks, changed paths, approval, or queue receipts; actual notification persistence and delivery stay on the existing host pathway with no auto-send.
+
+### Host responsibilities
+
+- Pre-approve and pin `agy.exe` (absolute path and lowercase SHA-512), provision an approved isolated worktree `cwd`, and run any profile, account, or quota checks outside `capture_agy` (this low-level function performs no profile lookup, account probes, workspace discovery, or `.git` checks).
+- Collect real, independent post-capture `allowed` scope, observed `changed` paths, and `required`/`checks` exit codes, and perform external human or host review before applying or merging worktree edits.
+
+### Limitations
+
+- **Child-only cleanup**: On failure, stderr anomaly, or timeout, PairTern kills and reaps only the direct `agy.exe` child process. Without a Windows Job Object, detached or spawned descendant processes are not terminated by PairTern and can outlive the call; full process-tree isolation remains a host responsibility.
+- **No auto-approval or auto-delivery**: Returning `Ok(ndjson)` from `capture_agy` or `Ok(intent)` from `CapturedTurn::prepare_success_notification_intent` never approves changes, updates Git, persists records, or dispatches notifications.
+- **Safe error boundaries**: `capture_agy` returns short static error codes (`&'static str`) and `CapturedTurn` returns safe `ExecutionError` variants without echoing provider stdout/stderr, prompts, or model output.

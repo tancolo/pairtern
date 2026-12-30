@@ -61,7 +61,7 @@ impl TrustedLaunchPolicy<'_> {
 
 #[path = "live.rs"]
 mod live;
-pub use live::{develop, doctor};
+pub use live::{capture_agy, develop, doctor};
 struct NativeTransport<'a>(TrustedLaunchPolicy<'a>);
 
 impl NativeTransport<'_> {

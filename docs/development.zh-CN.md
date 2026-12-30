@@ -133,3 +133,43 @@ $demo.FullName
 - `stdin` 上限为 64 KiB；格式化器的 `stdout`（256 KiB）、`stderr`（64 KiB）和单次运行时长（5 秒，超时终止并回收子进程）均受严格限制，并通过并发管道读写避免死锁。
 - 退出码：`0` 表示成功；`2` 表示用法错误、非法或非对象 JSON、字段结构/类型/重复键错误、哈希不匹配或超出输入限制（在解析或启动 `PAIRTERN_RUSTFMT` 之前快速拒绝）；`1` 表示环境、工具、超时、语法解析、不动点校验或 I/O 失败。失败时 `stdout` 为空且 `stderr` 简短安全，绝不回显源码内容或输入字段。
 - 审查边界：`verify format` 仅检查或返回格式化候选文本。范围核对、快照、人工审查、变更应用及最终构建测试均由外部流程负责。在测试环境设置好 `PAIRTERN_RUSTFMT` 后，可运行 `cargo test --frozen --test formatting` 验证集成测试。
+
+## 离线 AGY 执行评估
+
+`pairtern::execution` 提供纯离线 Rust 库模块（`assess`、`CapturedTurn` 与 `prepare_success_notification_intent`），用于核验宿主机采集的 AGY 执行证据，并在验证成功后于内存中构造现有的 `NotificationIntentRecord`。可运行 `cargo test --frozen --test execution` 执行其集成测试套件。
+
+### 调用方信任边界
+
+可信宿主机负责采集并在 `Evidence` 中显式提供独立、准确的执行事实：
+
+- 预期的 `task` 与 `origin`，以及固定的 AGY `session`（经 `SessionUuid` 校验的规范小写非全零 UUID）、`model` 与 `cwd`。
+- 采集到的 AGY NDJSON 事件流（`init` 须匹配精确的 `model`、`cwd` 以及 `permission_mode == "request-review"`，随后为零条或多条 `step_update`，最终恰好一条 `status == "SUCCESS"` 且 `response` 为非空字符串的 `result`），不枚举特定工具名、任务或编程语言。
+- 宿主机观测到的进程事实（`exit_code`、`timed_out`、`cancelled`、`stderr_anomaly`）、批准的精确安全仓库相对正斜杠路径范围（`allowed`）、实际变更路径（`changed`），以及独立检查项名称和退出码（`required`、`checks`）。
+
+PairTern 纯离线校验上述绑定关系、路径安全与变更范围、独立检查结果及 NDJSON 生命周期完整性。它绝不从模型文本或 Shell 输出推断证据，允许可修复的中间命令非零退出（最终仍以宿主机独立检查为准），且错误信息绝不回显模型内容。
+
+### 局限性
+
+- `assess(...) -> Ok(())` **仅**表示执行结果已具备独立审查条件，不代表已批准、合并或自动应用变更。
+- `prepare_success_notification_intent(...)` 会依次校验 `RunRecord`、`DeliveryRecord`（仅限 `DeliveryOutcome::Success`）、`HostContext` 来源绑定及 `Evidence`，并仅通过 `NotificationIntentRecord::new` 在内存中准备通知意图；不执行落盘、入队或实际发送通知。
+- 原生权限控制、沙箱隔离、命令执行及现有的仅提案实时 CLI 行为仍由 CLI 与可信宿主机负责；`pairtern::execution` 内部不执行任何 Shell、文件系统、网络或 Git I/O。
+
+## 可选单轮 AGY 工作树捕获（Windows）
+
+`pairtern::native::capture_agy(exe, sha512, cwd, prompt, timeout_secs)` 提供显式可选的 Windows 单轮 AGY 工作树执行库接口。它与保持不变的仅提案实时 CLI（`develop` 与 `doctor`）完全隔离，不新增 CLI 参数或二进制程序，也不执行入队、自动发送通知、Git 或网络操作。
+
+### 两阶段流程
+
+1. **第一阶段——捕获（`pairtern::native::capture_agy`）**：可信宿主机传入已批准的固定绝对路径 `agy.exe`、其 128 位小写 SHA-512 摘要、已批准且存在的绝对路径工作树 `cwd`、一条有界非空提示词以及 `1..=2700` 秒超时时间。PairTern 校验受信任路径（拒绝相对路径段、符号链接、联接点与重解析点），校验 SHA-512 并在启动期间持续持有只读共享（`FILE_SHARE_READ`）文件句柄，随后不经 Shell 直接启动进程，固定使用模型 `gemini-4-neon-high`、参数 `--no-server --sandbox --disable-slash-commands --settings <JSON> --model gemini-4-neon-high --print-timeout 0 --input-format stream-json --output-format stream-json`、工作区设置（`useG1Credits: false`、`modelProvider: ""`、`allowNonWorkspaceAccess: false`、`enableTerminalSandbox: true`、`disableSlashCommands: true`、`permissions.deny: ["read_url(*)","execute_url(*)","mcp(*)","download_url(*)"]`，无审批绕过）与白名单干净环境变量（绝不透传宿主环境中的密钥），并通过 `stdin` 发送恰好一条换行分隔的 JSON 用户事件后立即关闭输入流（EOF）。只有在有界并发管道读写完成、退出码为 `0`、`stderr` 无异常关键字（`AGY_ERROR`、`denied`、`timeout`、`failure` 等）且通过复用 H3 严格流校验（绑定首个 `init` 提供的规范非全零会话 UUID，要求精确 `model`、`cwd`、`permission_mode == "request-review"` 及非空字符串 `result.response`）后，才原样返回捕获的 NDJSON 字符串。
+2. **第二阶段——独立评估与通知意图桥接（`pairtern::execution::CapturedTurn`）**：捕获成功后，宿主机独立检查工作树以收集实际 `changed` 路径并独立运行验证命令（`checks`），随后通过 `CapturedTurn::parse(model, cwd, &ndjson)` 绑定精确事件流与会话，并桥接到 `Evidence`、`assess` 和 `prepare_success_notification_intent`。`capture_agy` 与 `CapturedTurn` 均不会伪造检查结果、变更路径、审批结论或队列回执；通知落盘与实际发送仍通过现有宿主机路径完成，不会自动发送。
+
+### 宿主机职责
+
+- 预先批准并固定 `agy.exe`（绝对路径与小写 SHA-512），准备隔离且已批准的工作树 `cwd`，并在 `capture_agy` 之外执行配置档案、账号或配额策略检查（该底层接口不读取配置档案、不探测账号、不发现工作区，也不要求存在 `.git`）。
+- 在捕获后独立采集真实的 `allowed` 范围、实际 `changed` 路径以及 `required`/`checks` 退出码，并在应用或合并工作树修改前完成外部审查。
+
+### 局限性
+
+- **仅限子进程清理**：在失败、`stderr` 异常或超时时，PairTern 仅终止并回收直接启动的 `agy.exe` 子进程。由于未使用 Windows 作业对象（Job Object），PairTern 不会终止已分离或由子进程派生的后代进程；完整的进程树隔离与清理仍由宿主机负责。
+- **无自动审批与无自动投递**：`capture_agy` 返回 `Ok(ndjson)` 或 `CapturedTurn::prepare_success_notification_intent` 返回 `Ok(intent)` 均不代表批准变更、修改 Git、持久化记录或发送通知。
+- **安全错误边界**：`capture_agy` 仅返回简短静态错误码（`&'static str`），`CapturedTurn` 仅返回安全的 `ExecutionError` 枚举变体，绝不回显提供方标准输出/标准错误、提示词或模型文本。

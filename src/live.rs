@@ -3,25 +3,34 @@ use super::{NativeTransport, TrustedLaunchPolicy, trusted_path};
 use crate::{
     HandoffStartReport,
     development::{Job, MAX_ANSWER, MAX_PROMPT, Proposal},
+    execution::{ExecutionError, validate_captured_stream},
     trusted::OriginBinding,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
+    collections::BTreeSet,
     env,
-    fs::{self, OpenOptions},
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{fs::OpenOptionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Component, Path, PathBuf, Prefix},
     process::{Command, Stdio},
+    sync::mpsc::RecvTimeoutError,
     thread,
     time::{Duration, Instant},
 };
 
 type Check<T> = Result<T, &'static str>;
-const MODEL: &str = "gemini-4-neon-high";
+pub(super) const MODEL: &str = "gemini-4-neon-high";
 const VERSION: &str = "1.6.5";
+const MIN_CAPTURE_TIMEOUT_SECS: u64 = 1;
+const MAX_CAPTURE_TIMEOUT_SECS: u64 = 2700;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,10 +117,219 @@ fn check_context(home: &Path, cwd: &Path) -> Check<()> {
     Ok(())
 }
 
+fn worktree_settings() -> String {
+    json!({
+        "useG1Credits": false,
+        "modelProvider": "",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "disableSlashCommands": true,
+        "permissions": {
+            "deny": [
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)",
+                "download_url(*)"
+            ]
+        }
+    })
+    .to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvProfile {
+    Minimal,
+    WorktreeDev,
+}
+
+const BASE_ENV_KEYS: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMDATA",
+    "COMSPEC",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+const WORKTREE_BUILD_ENV_KEYS: &[&str] = &[
+    "PATHEXT",
+    "LIB",
+    "INCLUDE",
+    "LIBPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+];
+
+fn normalize_drive_path_components(path: &Path) -> Option<Vec<String>> {
+    let raw = path.to_str()?;
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || raw.contains('"')
+    {
+        return None;
+    }
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        raw
+    };
+    for seg in stripped.split(['\\', '/']).skip(1) {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    let mut comps = Path::new(stripped).components();
+    let mut out = Vec::new();
+    match comps.next() {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {
+            out.push(prefix.as_os_str().to_str()?.to_ascii_lowercase());
+        }
+        _ => return None,
+    }
+    match comps.next() {
+        Some(Component::RootDir) => out.push("/".to_string()),
+        _ => return None,
+    }
+    for comp in comps {
+        match comp {
+            Component::Normal(seg) => out.push(seg.to_str()?.to_ascii_lowercase()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn build_worktree_path(
+    host_path: Option<&OsStr>,
+    system_root: &str,
+    worktree_cwd: &Path,
+    process_cwd: Option<&Path>,
+) -> OsString {
+    let wt_norm = normalize_drive_path_components(worktree_cwd);
+    let proc_norm = process_cwd.and_then(normalize_drive_path_components);
+    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut entries: Vec<PathBuf> = Vec::new();
+
+    if let Some(raw_path) = host_path {
+        for entry in env::split_paths(raw_path) {
+            let Some(norm) = normalize_drive_path_components(&entry) else {
+                continue;
+            };
+            if let Some(ref wt) = wt_norm
+                && ((wt.len() > 2 && norm.starts_with(wt)) || norm == *wt)
+            {
+                continue;
+            }
+            if let Some(ref proc_dir) = proc_norm
+                && norm == *proc_dir
+            {
+                continue;
+            }
+            if seen.insert(norm) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    let sys_trimmed = system_root.trim_end_matches(['\\', '/']);
+    for required in [
+        format!("{sys_trimmed}\\System32"),
+        sys_trimmed.to_string(),
+        format!("{sys_trimmed}\\System32\\WindowsPowerShell\\v1.0"),
+    ] {
+        let req_path = PathBuf::from(&required);
+        match normalize_drive_path_components(&req_path) {
+            Some(norm) => {
+                if seen.insert(norm) {
+                    entries.push(req_path);
+                }
+            }
+            None => entries.push(req_path),
+        }
+    }
+
+    env::join_paths(&entries).unwrap_or_else(|_| {
+        OsString::from(format!(
+            "{sys_trimmed}\\System32;{sys_trimmed};{sys_trimmed}\\System32\\WindowsPowerShell\\v1.0"
+        ))
+    })
+}
+
+fn build_client_env_from_lookup<F>(
+    profile: EnvProfile,
+    worktree_cwd: &Path,
+    process_cwd: Option<&Path>,
+    mut lookup: F,
+) -> Check<Vec<(&'static str, OsString)>>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let system = lookup("SYSTEMROOT")
+        .and_then(|v| v.into_string().ok())
+        .ok_or("environment_missing")?;
+    let path_value = match profile {
+        EnvProfile::Minimal => OsString::from(format!("{system}\\System32;{system}")),
+        EnvProfile::WorktreeDev => {
+            let host_path = lookup("PATH");
+            build_worktree_path(host_path.as_deref(), &system, worktree_cwd, process_cwd)
+        }
+    };
+
+    let mut env_pairs: Vec<(&'static str, OsString)> = vec![
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", OsString::from("true")),
+        ("PATH", path_value),
+        (
+            "DOCKER_HOST",
+            OsString::from(r"npipe:////./pipe/disabled-pairtern"),
+        ),
+    ];
+
+    for &key in BASE_ENV_KEYS {
+        if let Some(v) = lookup(key) {
+            env_pairs.push((key, v));
+        }
+    }
+    if profile == EnvProfile::WorktreeDev {
+        for &key in WORKTREE_BUILD_ENV_KEYS {
+            if let Some(v) = lookup(key) {
+                env_pairs.push((key, v));
+            }
+        }
+    }
+
+    Ok(env_pairs)
+}
+
 struct Client<'a> {
-    exe: &'a str,
+    exe: &'a Path,
     cwd: &'a Path,
     settings: String,
+    env_profile: EnvProfile,
 }
 fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -124,36 +342,23 @@ fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
 }
 impl Client<'_> {
     fn call(&self, args: &[&str], input: Option<Vec<u8>>, seconds: u64) -> Check<String> {
-        let system = variable("SYSTEMROOT")?;
+        let process_cwd = env::current_dir().ok();
+        let env_pairs = build_client_env_from_lookup(
+            self.env_profile,
+            self.cwd,
+            process_cwd.as_deref(),
+            |key| env::var_os(key),
+        )?;
         let mut cmd = Command::new(self.exe);
         cmd.current_dir(self.cwd)
             .args(args)
             .env_clear()
             .creation_flags(0x08000000)
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .env("PATH", format!("{system}\\System32;{system}"))
-            .env("DOCKER_HOST", r"npipe:////./pipe/disabled-pairtern")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for key in [
-            "SYSTEMROOT",
-            "WINDIR",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "TEMP",
-            "TMP",
-            "USERNAME",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "PROGRAMDATA",
-            "COMSPEC",
-            "PROCESSOR_ARCHITECTURE",
-        ] {
-            if let Some(v) = env::var_os(key) {
-                cmd.env(key, v);
-            }
+        for (key, value) in env_pairs {
+            cmd.env(key, value);
         }
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut child = cmd.spawn().map_err(|_| "provider_launch")?;
@@ -185,7 +390,10 @@ impl Client<'_> {
             for _ in 0..3 {
                 let (kind, bytes) = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| "provider_timeout")?;
+                    .map_err(|err| match err {
+                        RecvTimeoutError::Timeout => "provider_timeout",
+                        RecvTimeoutError::Disconnected => "provider_io",
+                    })?;
                 let s = String::from_utf8(bytes?).map_err(|_| "provider_encoding")?;
                 if kind == 0 {
                     output = s;
@@ -193,6 +401,7 @@ impl Client<'_> {
                     let lower = s.to_ascii_lowercase();
                     require(
                         ![
+                            "agy_error",
                             "denied",
                             "permission",
                             "invalid",
@@ -202,8 +411,11 @@ impl Client<'_> {
                             "quota",
                             "forbidden",
                             "failed",
+                            "failure",
                             "error",
                             "timeout",
+                            "timed out",
+                            "timed_out",
                             "deadline exceeded",
                         ]
                         .iter()
@@ -221,7 +433,8 @@ impl Client<'_> {
                 thread::sleep(Duration::from_millis(20));
             }
         })();
-        if result.is_err() && child.kill().is_ok() {
+        if result.is_err() {
+            let _ = child.kill();
             let _ = child.wait();
         }
         result
@@ -445,9 +658,10 @@ fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>
     check_context(&home, &root)?;
     fs::create_dir(&work).map_err(|_| "worker_directory")?;
     let client = Client {
-        exe: &profile.agy,
+        exe,
         cwd: &work,
         settings: settings(),
+        env_profile: EnvProfile::Minimal,
     };
     let result = (|| {
         client.preflight(&profile.account_sha256)?;
@@ -478,6 +692,223 @@ pub fn develop(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
 
 pub fn doctor() -> Check<()> {
     launch(Path::new("."), None).map(|_| ())
+}
+
+pub(super) fn run_with_live_profile<T>(
+    extra_context_dir: Option<&Path>,
+    run: &crate::RunId,
+    action: impl FnOnce(
+        &Path,
+        &str,
+        Box<
+            dyn FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation
+                + '_,
+        >,
+    ) -> Check<T>,
+) -> Check<T> {
+    let home = PathBuf::from(variable("USERPROFILE")?);
+    let root = home.join(".pairtern-live");
+    let path = root.join("live.json");
+    require(
+        trusted_path(&path) && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 8192),
+        "profile_missing",
+    )?;
+    let profile: Profile = serde_json::from_slice(&fs::read(path).map_err(|_| "profile")?)
+        .map_err(|_| "profile_invalid")?;
+    let keys = [
+        "SYSTEMROOT",
+        "WINDIR",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PROGRAMDATA",
+        "COMSPEC",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    let vars: Vec<_> = keys
+        .iter()
+        .filter_map(|k| env::var(k).ok().map(|v| (*k, v)))
+        .collect();
+    let mut environment: Vec<_> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let system = variable("SYSTEMROOT")?;
+    let search = format!("{system}\\System32;{system}");
+    environment.push(("PATH", &search));
+    let policy = TrustedLaunchPolicy {
+        executable: &profile.codex,
+        directory: root.to_str().ok_or("profile")?,
+        sha256: decode_hash(&profile.codex_sha256)?,
+        environment: &environment,
+    };
+    let _host = policy.verify().ok_or("host_changed")?;
+    let exe = Path::new(&profile.agy);
+    let _agy = verify_agy_pin(exe, &profile.agy_sha512)?;
+    check_context(&home, &root)?;
+    if let Some(dir) = extra_context_dir {
+        check_context(&home, dir)?;
+    }
+    let preflight_dir = root.join(run.as_str());
+    fs::create_dir(&preflight_dir).map_err(|_| "worker_directory")?;
+    let preflight_result = {
+        let client = Client {
+            exe,
+            cwd: &preflight_dir,
+            settings: settings(),
+            env_profile: EnvProfile::Minimal,
+        };
+        client.preflight(&profile.account_sha256)
+    };
+    let _ = fs::remove_dir(&preflight_dir);
+    preflight_result?;
+    action(
+        exe,
+        &profile.agy_sha512,
+        Box::new(move |request| NativeTransport(policy).send(request)),
+    )
+}
+
+pub(super) fn is_clean_trusted_path(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        && trusted_path(path)
+}
+
+fn verify_agy_pin(exe: &Path, expected_sha512: &str) -> Check<File> {
+    require(
+        expected_sha512.len() == 128
+            && expected_sha512
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid_pin",
+    )?;
+    require(
+        is_clean_trusted_path(exe) && exe.file_name().and_then(|n| n.to_str()) == Some("agy.exe"),
+        "provider_path",
+    )?;
+    // Hold a FILE_SHARE_READ-only handle through launch to prevent write/delete replacement.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(exe)
+        .map_err(|_| "provider_unavailable")?;
+    let meta = file.metadata().map_err(|_| "provider_unavailable")?;
+    require(
+        meta.is_file() && meta.file_attributes() & 0x400 == 0,
+        "provider_path",
+    )?;
+    let mut digest = Sha512::new();
+    io::copy(&mut file, &mut digest).map_err(|_| "provider_read")?;
+    require(
+        format!("{:x}", digest.finalize()) == expected_sha512,
+        "provider_changed",
+    )?;
+    Ok(file)
+}
+
+fn map_stream_error(err: ExecutionError) -> &'static str {
+    match err {
+        ExecutionError::EmptyNdjson
+        | ExecutionError::MalformedNdjsonLine { .. }
+        | ExecutionError::UnknownEnvelope { .. }
+        | ExecutionError::UnknownEnvelopeField { .. } => "stream_invalid",
+        ExecutionError::StreamErrorEvent { .. } => "provider_error",
+        ExecutionError::MissingInit
+        | ExecutionError::DuplicateInit { .. }
+        | ExecutionError::InvalidInitPayload { .. }
+        | ExecutionError::InvalidSessionUuid(_)
+        | ExecutionError::SessionMismatch { .. }
+        | ExecutionError::ModelMismatch { .. }
+        | ExecutionError::CwdMismatch { .. } => "provider_binding",
+        ExecutionError::InvalidStepUpdate { .. }
+        | ExecutionError::InvalidStepState { .. }
+        | ExecutionError::InvalidStepType { .. }
+        | ExecutionError::MissingToolIdentity { .. }
+        | ExecutionError::InconsistentToolIdentity { .. }
+        | ExecutionError::UnpairedToolDone { .. }
+        | ExecutionError::DuplicateToolActive { .. }
+        | ExecutionError::StepTypeMismatch { .. }
+        | ExecutionError::ToolIdentityMismatch { .. }
+        | ExecutionError::StepUpdateAfterDone { .. }
+        | ExecutionError::StepError { .. }
+        | ExecutionError::UnfinishedStep { .. } => "unexpected_step",
+        ExecutionError::MissingResult
+        | ExecutionError::DuplicateResult { .. }
+        | ExecutionError::PostTerminalEvent { .. }
+        | ExecutionError::InvalidResultPayload { .. }
+        | ExecutionError::NonSuccessResultStatus { .. }
+        | ExecutionError::InvalidFinishedReason { .. } => "result_invalid",
+        _ => "stream_invalid",
+    }
+}
+
+/// Opt-in, low-level one-turn AGY worktree capture for a trusted Windows host.
+///
+/// The caller supplies an already-approved absolute pinned `agy.exe` path, lowercase
+/// SHA-512 digest, approved existing absolute worktree `cwd`, one bounded nonblank prompt,
+/// and a timeout in `1..=2700` seconds. Returns the exact captured NDJSON stream only when
+/// the child exits cleanly with no stderr anomalies and passes strict H3 stream validation.
+///
+/// Cleanup limitation: on failure or timeout, only the direct `agy.exe` child process is
+/// terminated and reaped (no Windows Job Object for detached descendants).
+pub fn capture_agy(
+    exe: &Path,
+    sha512: &str,
+    cwd: &Path,
+    prompt: &str,
+    timeout_secs: u64,
+) -> Result<String, &'static str> {
+    require(
+        !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
+        "invalid_prompt",
+    )?;
+    require(
+        (MIN_CAPTURE_TIMEOUT_SECS..=MAX_CAPTURE_TIMEOUT_SECS).contains(&timeout_secs),
+        "invalid_timeout",
+    )?;
+    require(
+        is_clean_trusted_path(cwd) && fs::symlink_metadata(cwd).is_ok_and(|m| m.is_dir()),
+        "workspace_path",
+    )?;
+    let cwd_str = cwd.to_str().ok_or("workspace_path")?;
+    let _pin = verify_agy_pin(exe, sha512)?;
+
+    let mut input = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
+        .map_err(|_| "prompt")?;
+    input.push(b'\n');
+
+    let client = Client {
+        exe,
+        cwd,
+        settings: worktree_settings(),
+        env_profile: EnvProfile::WorktreeDev,
+    };
+    let captured = client.call(
+        &[
+            "--no-server",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings",
+            &client.settings,
+            "--model",
+            MODEL,
+            "--print-timeout",
+            "0",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ],
+        Some(input),
+        timeout_secs,
+    )?;
+
+    validate_captured_stream(&captured, None, MODEL, cwd_str).map_err(map_stream_error)?;
+    Ok(captured)
 }
 
 #[cfg(test)]
@@ -587,5 +1018,167 @@ mod policy_tests {
                     .contains(&json!(format!("{tool}(*)")))
             );
         }
+    }
+
+    #[test]
+    fn m37c_worktree_env_reuses_sanitized_path_and_build_context_without_secrets() {
+        use std::collections::BTreeMap;
+
+        let host_env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("SYSTEMROOT", r"C:\Windows"),
+            ("WINDIR", r"C:\Windows"),
+            ("USERPROFILE", r"C:\Users\Dev"),
+            ("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            (
+                "PATH",
+                concat!(
+                    r";.;.\bin;relative\tools;C:drive_rel;\\server\share;",
+                    r"D:\store-base;D:\worktrees\wt1;D:\worktrees\wt1\bin;",
+                    r"C:\Users\Dev\.cargo\bin;C:\Program Files\MSVC\bin;",
+                    r"C:\Windows\System32;C:\Windows\system32\;",
+                    r"C:\Windows\.\System32;C:\Windows\..\System32"
+                ),
+            ),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD;.PS1"),
+            ("LIB", r"C:\Program Files\MSVC\lib"),
+            ("INCLUDE", r"C:\Program Files\MSVC\include"),
+            ("LIBPATH", r"C:\Program Files\MSVC\libpath"),
+            ("CARGO_HOME", r"C:\Users\Dev\.cargo"),
+            ("RUSTUP_HOME", r"C:\Users\Dev\.rustup"),
+            ("RUSTUP_TOOLCHAIN", "1.101-x86_64-pc-windows-msvc"),
+            ("CODEX_THREAD_ID", "11111111-2222-4333-8444-555555555555"),
+            ("OPENAI_API_KEY", "sk-secret-openai"),
+            ("GEMINI_API_KEY", "AIzaSecretGemini"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("GITHUB_TOKEN", "ghp_secret_token"),
+        ]);
+
+        let wt_cwd = Path::new(r"D:\worktrees\wt1");
+        let proc_cwd = Path::new(r"D:\store-base");
+
+        // WorktreeDev restores sanitized host PATH + WindowsPowerShell\v1.0 + build context without secrets.
+        let wt_pairs =
+            build_client_env_from_lookup(EnvProfile::WorktreeDev, wt_cwd, Some(proc_cwd), |k| {
+                host_env.get(k).map(OsString::from)
+            })
+            .expect("worktree env");
+        let wt_map: BTreeMap<&str, String> = wt_pairs
+            .into_iter()
+            .map(|(k, v)| (k, v.into_string().unwrap()))
+            .collect();
+
+        assert_eq!(wt_map.get("AGY_CLI_DISABLE_AUTO_UPDATE").unwrap(), "true");
+        assert_eq!(
+            wt_map.get("DOCKER_HOST").unwrap(),
+            r"npipe:////./pipe/disabled-pairtern"
+        );
+        assert_eq!(wt_map.get("PATHEXT").unwrap(), ".COM;.EXE;.BAT;.CMD;.PS1");
+        assert_eq!(wt_map.get("LIB").unwrap(), r"C:\Program Files\MSVC\lib");
+        assert_eq!(
+            wt_map.get("INCLUDE").unwrap(),
+            r"C:\Program Files\MSVC\include"
+        );
+        assert_eq!(
+            wt_map.get("LIBPATH").unwrap(),
+            r"C:\Program Files\MSVC\libpath"
+        );
+        assert_eq!(wt_map.get("CARGO_HOME").unwrap(), r"C:\Users\Dev\.cargo");
+        assert_eq!(wt_map.get("RUSTUP_HOME").unwrap(), r"C:\Users\Dev\.rustup");
+        assert_eq!(
+            wt_map.get("RUSTUP_TOOLCHAIN").unwrap(),
+            "1.101-x86_64-pc-windows-msvc"
+        );
+
+        for forbidden in [
+            "CODEX_THREAD_ID",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(
+                !wt_map.contains_key(forbidden),
+                "secret env var {forbidden} must not pass through"
+            );
+        }
+
+        let path_entries: Vec<String> = env::split_paths(wt_map.get("PATH").unwrap())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let lower_entries: Vec<String> = path_entries
+            .iter()
+            .map(|p| p.trim_end_matches('\\').to_ascii_lowercase())
+            .collect();
+        assert!(lower_entries.contains(&r"c:\users\dev\.cargo\bin".to_string()));
+        assert!(lower_entries.contains(&r"c:\program files\msvc\bin".to_string()));
+        assert!(lower_entries.contains(&r"c:\windows\system32".to_string()));
+        assert!(lower_entries.contains(&r"c:\windows".to_string()));
+        assert!(
+            lower_entries.contains(&r"c:\windows\system32\windowspowershell\v1.0".to_string()),
+            "WindowsPowerShell\\v1.0 must be ensured under SystemRoot"
+        );
+        assert_eq!(
+            lower_entries
+                .iter()
+                .filter(|p| p.as_str() == r"c:\windows\system32")
+                .count(),
+            1,
+            "duplicate System32 entries must be deduplicated"
+        );
+        for bad in [
+            "",
+            ".",
+            r".\bin",
+            r"relative\tools",
+            "c:drive_rel",
+            r"\\server\share",
+            r"d:\store-base",
+            r"d:\worktrees\wt1",
+            r"d:\worktrees\wt1\bin",
+        ] {
+            assert!(
+                !lower_entries.contains(&bad.to_string()),
+                "unsafe/cwd PATH entry '{bad}' must be excluded"
+            );
+        }
+
+        // Proposal/preflight Minimal profile remains strictly minimal.
+        let min_pairs =
+            build_client_env_from_lookup(EnvProfile::Minimal, wt_cwd, Some(proc_cwd), |k| {
+                host_env.get(k).map(OsString::from)
+            })
+            .expect("minimal env");
+        let min_map: BTreeMap<&str, String> = min_pairs
+            .into_iter()
+            .map(|(k, v)| (k, v.into_string().unwrap()))
+            .collect();
+        assert_eq!(
+            min_map.get("PATH").unwrap(),
+            r"C:\Windows\System32;C:\Windows"
+        );
+        for worktree_only in [
+            "PATHEXT",
+            "LIB",
+            "INCLUDE",
+            "LIBPATH",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "OPENAI_API_KEY",
+            "CODEX_THREAD_ID",
+        ] {
+            assert!(
+                !min_map.contains_key(worktree_only),
+                "minimal profile must not include {worktree_only}"
+            );
+        }
+
+        // Worktree settings preserve sandbox, request-review default, and no command allowlist.
+        let wt_cfg: Value = serde_json::from_str(&worktree_settings()).unwrap();
+        assert_eq!(wt_cfg["enableTerminalSandbox"], true);
+        assert_eq!(wt_cfg["allowNonWorkspaceAccess"], false);
+        assert_eq!(wt_cfg["disableSlashCommands"], true);
+        assert!(wt_cfg.get("toolPermission").is_none());
+        assert!(wt_cfg["permissions"].get("allow").is_none());
     }
 }

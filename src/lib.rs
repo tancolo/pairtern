@@ -2,6 +2,7 @@
 
 pub mod bundle;
 pub mod development;
+pub mod execution;
 pub mod handoff;
 pub mod host;
 #[cfg(windows)]
