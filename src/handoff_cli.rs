@@ -237,6 +237,39 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
         println!("{}", exec.stdout_json);
         return ExitCode::from(exec.exit_code);
     }
+    if matches!(args, ["worktree", ..]) {
+        if args.len() != 1 {
+            let exec =
+                HandoffCliOutput::error("worktree", "usage_invalid_arguments").into_execution(2);
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(exec.exit_code);
+        }
+        #[cfg(windows)]
+        {
+            let exec = match read_bounded_stdin(io::stdin()) {
+                Ok(bytes) => match pairtern::native::worktree::parse_worktree_request(&bytes) {
+                    Ok(req) => match pairtern::native::run_worktree(&cwd, &req) {
+                        Ok(report) => start_output("worktree", Ok(report)),
+                        Err(code) => HandoffCliOutput::error("worktree", code).into_execution(1),
+                    },
+                    Err(code) => HandoffCliOutput::error("worktree", code).into_execution(2),
+                },
+                Err(StdinError::Io) => {
+                    HandoffCliOutput::error("worktree", "stdin_io_error").into_execution(1)
+                }
+                Err(_) => HandoffCliOutput::error("worktree", "invalid_request").into_execution(2),
+            };
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(exec.exit_code);
+        }
+        #[cfg(not(windows))]
+        {
+            let exec =
+                HandoffCliOutput::error("worktree", "platform_not_supported").into_execution(1);
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(exec.exit_code);
+        }
+    }
     let origin_env = read_origin_env();
     let exec =
         execute_handoff_with_starter(args, &cwd, origin_env, io::stdin(), invoke_production_start);
@@ -475,7 +508,7 @@ fn start_output(
         Ok(report) => {
             let accepted = report.notification_accepted();
             let succeeded = accepted
-                && (!matches!(action, "develop" | "bundle")
+                && (!matches!(action, "develop" | "bundle" | "worktree")
                     || report.delivery_outcome == DeliveryOutcome::Success);
             let mut out = HandoffCliOutput::base(succeeded, action);
             out.run_id = Some(report.run_id);

@@ -24,6 +24,7 @@ Usage:
   pairtern handoff changes <RUN_ID>      Validate edits using a claim receipt on stdin
   pairtern handoff doctor                Windows, check live prerequisites
   pairtern handoff develop               Windows, one Gemini proposal from stdin
+  pairtern handoff worktree              Windows, one bounded worktree run from stdin
   pairtern handoff start <correct|flawed|failure>
   pairtern handoff inspect <RUN_ID>
   pairtern handoff claim <RUN_ID>
@@ -51,6 +52,9 @@ Handoff operations (single JSON output; pack is offline, others require CODEX_TH
   handoff doctor     Check the live profile, account and subscription without sending a task
   handoff develop    Send one UTF-8 prompt (up to 32 KiB on stdin) and queue a notification
                      Review the untrusted proposal separately before applying changes
+  handoff worktree   Run one bounded Gemini turn in an existing linked Git worktree
+                     Read strict JSON {worktree,prompt,allowed,timeout_secs} on stdin;
+                     verify scope/hashes/content checks and queue a summary notification
   handoff start <SCENARIO>
                      Start a handoff run via the Windows native boundary
                      (simulation only, host sending disabled for start)

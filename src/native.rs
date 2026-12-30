@@ -61,7 +61,10 @@ impl TrustedLaunchPolicy<'_> {
 
 #[path = "live.rs"]
 mod live;
+#[path = "worktree.rs"]
+pub mod worktree;
 pub use live::{capture_agy, develop, doctor};
+pub use worktree::run_worktree;
 struct NativeTransport<'a>(TrustedLaunchPolicy<'a>);
 
 impl NativeTransport<'_> {

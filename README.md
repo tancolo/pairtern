@@ -6,7 +6,7 @@ PairTern is a Windows-first tool for solo developers building a workflow where o
 
 ## Live development on Windows
 
-[Configure a real handoff](docs/live.md) to send a bounded task to Gemini and queue a notification to the originating Codex conversation. Review the proposal before applying changes. Use `pairtern handoff doctor` to check your setup.
+Follow the [Windows setup guide](docs/live.md) and run `pairtern handoff doctor`. Use `handoff worktree` to let Gemini edit files and run tests in an existing linked Git worktree. Use `handoff develop` or `handoff bundle` for proposals only. Review the delivery in the original Codex conversation. PairTern does not merge or commit changes.
 
 ## Offline handoff
 

@@ -6,7 +6,7 @@ PairTern 是一款优先支持 Windows 的个人开发者工具。目标是由�
 
 ## Windows 真实开发
 
-[配置真实交接](docs/live.zh-CN.md)，用 `pairtern handoff doctor` 检查环境，再由原 Codex 会话发起 Gemini 开发任务。PairTern 保存提案并向原会话投递通知。复核通过后再决定是否应用。
+请先[配置真实交接](docs/live.zh-CN.md)，并用 `pairtern handoff doctor` 检查环境。使用 `handoff worktree` 让 Gemini 在已有的独立 Git 工作树中直接修改文件并运行测试，或用 `handoff develop` 和 `handoff bundle` 仅生成提案。原 Codex 会话收到通知后需独立复核。PairTern 不会自动合并或提交。
 
 ## 离线交接
 
