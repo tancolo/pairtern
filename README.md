@@ -60,4 +60,4 @@ Look for `ack_pending`. The decision is already saved, so only the acknowledgmen
 
 `status`, `pending`, and `--help` are read-only. See the [simulation guide](docs/simulation.md) for the files written by `simulate`, the [protocol](docs/protocol.md) for record formats, the [live & worktree guide](docs/live.md) for real Windows handoffs, and the [development guide](docs/development.md) for builds and tests.
 
-Distribution and licensing are still undecided.
+See [Windows CI and release rehearsals](docs/release.md). Public distribution awaits a license decision.

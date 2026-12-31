@@ -60,4 +60,4 @@ ptern pending
 
 `status`、`pending` 和 `--help` 均为只读命令。请参阅[模拟交付指南](docs/simulation.zh-CN.md)了解 `simulate` 写入的文件，参阅[交接协议](docs/protocol.zh-CN.md)了解记录格式，参阅[真实开发与工作树指南](docs/live.zh-CN.md)了解真实交接流程，或参阅[开发指南](docs/development.zh-CN.md)了解构建与测试步骤。
 
-发布方式与许可证仍待确定。
+参阅 [Windows 自动检查与发布演练](docs/release.zh-CN.md)。公开分发前仍需确定许可证。
