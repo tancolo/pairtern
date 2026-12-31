@@ -175,7 +175,74 @@ impl HandoffCliOutput {
     }
 }
 
-pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
+pub(crate) fn error_json(action: &'static str, diagnostic_code: &'static str) -> String {
+    HandoffCliOutput::error(action, diagnostic_code)
+        .into_execution(2)
+        .stdout_json
+}
+
+fn resolve_handoff_store_root(explicit: Option<&Path>) -> Result<std::path::PathBuf, &'static str> {
+    match explicit {
+        Some(path) => {
+            crate::validate_existing_store_root_path(path, true)?;
+            Ok(path.to_path_buf())
+        }
+        None => env::current_dir().map_err(|_| "cwd_unavailable"),
+    }
+}
+
+pub(crate) fn handle_handoff(args: &[&str], explicit_store_root: Option<&Path>) -> ExitCode {
+    if matches!(args, ["doctor", ..]) {
+        if let Some(root) = explicit_store_root
+            && crate::validate_existing_store_root_path(root, false).is_err()
+        {
+            let exec = HandoffCliOutput::error("doctor", "invalid_store_root").into_execution(1);
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(1);
+        }
+        #[cfg(windows)]
+        {
+            match args {
+                ["doctor"] => {
+                    let (out, code) = match pairtern::native::doctor() {
+                        Ok(()) => (HandoffCliOutput::base(true, "doctor"), 0),
+                        Err(code) => (HandoffCliOutput::error("doctor", code), 1),
+                    };
+                    println!("{}", out.into_execution(code).stdout_json);
+                    return ExitCode::from(code);
+                }
+                ["doctor", "--print-profile"] => match pairtern::native::print_profile() {
+                    Ok(val) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&val)
+                                .unwrap_or_else(|_| FALLBACK_ERROR_JSON.to_string())
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(code) => {
+                        let exec = HandoffCliOutput::error("doctor", code).into_execution(1);
+                        println!("{}", exec.stdout_json);
+                        return ExitCode::from(1);
+                    }
+                },
+                _ => {
+                    let exec = HandoffCliOutput::error("doctor", "usage_invalid_arguments")
+                        .into_execution(2);
+                    println!("{}", exec.stdout_json);
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let exec =
+                HandoffCliOutput::error("doctor", "platform_not_supported").into_execution(1);
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(1);
+        }
+    }
+
     let cwd = match env::current_dir() {
         Ok(dir) => dir,
         Err(_) => {
@@ -185,7 +252,18 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
         }
     };
     if matches!(args, ["pack" | "changes", ..]) {
-        return match bundle_io(args, &cwd) {
+        let store_root = if matches!(args, ["changes", ..]) {
+            match resolve_handoff_store_root(explicit_store_root) {
+                Ok(dir) => dir,
+                Err(code) => {
+                    println!("{}", serde_json::json!({"error": code}));
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            cwd.clone()
+        };
+        return match bundle_io(args, &cwd, &store_root) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
@@ -195,15 +273,6 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
                 ExitCode::from(rc)
             }
         };
-    }
-    #[cfg(windows)]
-    if args == ["doctor"] {
-        let (out, code) = match pairtern::native::doctor() {
-            Ok(()) => (HandoffCliOutput::base(true, "doctor"), 0),
-            Err(code) => (HandoffCliOutput::error("doctor", code), 1),
-        };
-        println!("{}", out.into_execution(code).stdout_json);
-        return ExitCode::from(code);
     }
     #[cfg(windows)]
     if args == ["develop"] || args == ["bundle"] {
@@ -220,12 +289,20 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
                 if !prompt.trim().is_empty()
                     && prompt.len() <= pairtern::development::MAX_PROMPT =>
             {
+                let store_root = match resolve_handoff_store_root(explicit_store_root) {
+                    Ok(dir) => dir,
+                    Err(code) => {
+                        let e = HandoffCliOutput::error(action, code).into_execution(1);
+                        println!("{}", e.stdout_json);
+                        return ExitCode::from(1);
+                    }
+                };
                 let result = if action == "bundle" {
                     let text = prompt.trim_end_matches(['\r', '\n']);
                     pairtern::bundle::verify(&cwd, text)
-                        .and_then(|_| pairtern::native::develop(&cwd, text))
+                        .and_then(|_| pairtern::native::develop(&store_root, text))
                 } else {
-                    pairtern::native::develop(&cwd, &prompt)
+                    pairtern::native::develop(&store_root, &prompt)
                 };
                 match result {
                     Ok(report) => start_output(action, Ok(report)),
@@ -248,8 +325,13 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
         {
             let exec = match read_bounded_stdin(io::stdin()) {
                 Ok(bytes) => match pairtern::native::worktree::parse_worktree_request(&bytes) {
-                    Ok(req) => match pairtern::native::run_worktree(&cwd, &req) {
-                        Ok(report) => start_output("worktree", Ok(report)),
+                    Ok(req) => match resolve_handoff_store_root(explicit_store_root) {
+                        Ok(store_root) => match pairtern::native::run_worktree(&store_root, &req) {
+                            Ok(report) => start_output("worktree", Ok(report)),
+                            Err(code) => {
+                                HandoffCliOutput::error("worktree", code).into_execution(1)
+                            }
+                        },
                         Err(code) => HandoffCliOutput::error("worktree", code).into_execution(1),
                     },
                     Err(code) => HandoffCliOutput::error("worktree", code).into_execution(2),
@@ -270,19 +352,36 @@ pub(crate) fn handle_handoff(args: &[&str]) -> ExitCode {
             return ExitCode::from(exec.exit_code);
         }
     }
+    let store_root = match resolve_handoff_store_root(explicit_store_root) {
+        Ok(dir) => dir,
+        Err(code) => {
+            let exec = HandoffCliOutput::error("handoff", code).into_execution(1);
+            println!("{}", exec.stdout_json);
+            return ExitCode::from(1);
+        }
+    };
     let origin_env = read_origin_env();
-    let exec =
-        execute_handoff_with_starter(args, &cwd, origin_env, io::stdin(), invoke_production_start);
+    let exec = execute_handoff_with_starter(
+        args,
+        &store_root,
+        origin_env,
+        io::stdin(),
+        invoke_production_start,
+    );
     println!("{}", exec.stdout_json);
     ExitCode::from(exec.exit_code)
 }
 
-fn bundle_io(args: &[&str], cwd: &Path) -> Result<String, (&'static str, u8)> {
+fn bundle_io(
+    args: &[&str],
+    repo_cwd: &Path,
+    store_root: &Path,
+) -> Result<String, (&'static str, u8)> {
     match args {
         ["pack"] => {
             let bytes = read_bounded_stdin(io::stdin()).map_err(|_| ("invalid_plan", 2))?;
             let spec = std::str::from_utf8(&bytes).map_err(|_| ("invalid_plan", 2))?;
-            pairtern::bundle::pack(cwd, spec).map_err(|e| (e, 2))
+            pairtern::bundle::pack(repo_cwd, spec).map_err(|e| (e, 2))
         }
         ["changes", id] => {
             let id = RunId::new(*id).map_err(|_| ("invalid_run", 2))?;
@@ -292,14 +391,14 @@ fn bundle_io(args: &[&str], cwd: &Path) -> Result<String, (&'static str, u8)> {
                 return Err(("claim_receipt_run_id_mismatch", 2));
             }
             let origin = resolve_origin(read_origin_env()).map_err(|e| (e, 1))?;
-            let review = load_review_evidence(cwd, origin.context(), &c)
+            let review = load_review_evidence(store_root, origin.context(), &c)
                 .map_err(|_| ("unverified_claim", 1))?;
             let UntrustedDeliveryEvidence::Development(dev) = review.untrusted_evidence else {
                 return Err(("wrong_task", 1));
             };
             let p = dev.proposal.ok_or(("no_proposal", 1))?;
             let changes =
-                pairtern::bundle::changes(cwd, &dev.prompt, &p.text).map_err(|e| (e, 1))?;
+                pairtern::bundle::changes(repo_cwd, &dev.prompt, &p.text).map_err(|e| (e, 1))?;
             Ok(serde_json::json!({"run_id":id,"untrusted":true,"changes":changes}).to_string())
         }
         _ => Err(("usage_invalid_arguments", 2)),
