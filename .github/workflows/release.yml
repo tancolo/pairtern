@@ -38,11 +38,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Run full CI and verify extracted ZIP
+      - name: Run full CI and verify licenses and extracted ZIP
         id: package
         shell: pwsh
         run: ./scripts/ci.ps1 -Package
-      - name: Require explicit publication approval and license
+      - name: Require explicit publication approval
         if: ${{ !inputs.dry_run }}
         shell: pwsh
         env:
@@ -50,9 +50,6 @@ jobs:
           TAG: ${{ steps.package.outputs.tag }}
         run: |
           if (!$env:TAG -or $env:CONFIRMATION -cne $env:TAG) { throw 'Confirm the exact version tag' }
-          if (!(Test-Path LICENSE -PathType Leaf) -or !(Get-Content -Raw LICENSE).Trim()) {
-            throw 'Approve and commit LICENSE before publication'
-          }
       - name: Store the verified package for one day
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

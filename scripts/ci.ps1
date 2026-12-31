@@ -45,7 +45,7 @@ try {
     & $exe --help
     if ($LASTEXITCODE) { throw 'CLI smoke test failed' }
     if ($Package) {
-        & "$PSScriptRoot/package-release.ps1" -Executable $exe
+        & "$PSScriptRoot/package-release.ps1" -Executable $exe -OfflineConfig $OfflineConfig
     }
 } finally {
     $env:CARGO_TARGET_DIR = $oldTarget

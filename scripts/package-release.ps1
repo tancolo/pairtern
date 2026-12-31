@@ -1,8 +1,8 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $Executable)
+param([Parameter(Mandatory)][string] $Executable, [string] $OfflineConfig)
 
-# Local packaging only. This script has no publishing credentials or network commands.
+# Packaging only. Cargo may fetch locked sources unless an offline config is supplied.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Push-Location $root
@@ -11,6 +11,21 @@ try {
     if ($LASTEXITCODE) { throw 'Could not read package metadata' }
     $packages = @(($raw | ConvertFrom-Json).packages | Where-Object name -eq 'pairtern')
     if ($packages.Count -ne 1) { throw 'Expected one pairtern package' }
+    $sysroot = rustc --print sysroot
+    if ($LASTEXITCODE) { throw 'Could not locate Rust notices' }
+    $rustDocs = Join-Path $sysroot 'share/doc/rust'
+    $template = Get-Content -Raw -Encoding utf8 "$rustDocs/licenses/MIT.txt"
+    $expected = $template.Replace('<year> <copyright holders>', '2026 tancolo')
+    $license = Get-Content -Raw -Encoding utf8 LICENSE
+    if ($packages[0].license -cne 'MIT' -or
+        ($license.Trim() -replace '\s+', ' ') -cne ($expected.Trim() -replace '\s+', ' ')) {
+        throw 'Review Cargo license, MIT text and attribution'
+    }
+    $notices = & "$PSScriptRoot/dependency-notices.ps1" -OfflineConfig $OfflineConfig
+    $checked = Get-Content -Raw -Encoding utf8 THIRD-PARTY-NOTICES.txt
+    if ($checked.Replace("`r`n", "`n").TrimEnd() -cne $notices) { throw 'Review third-party notices' }
+    $library = Get-Item -LiteralPath "$rustDocs/COPYRIGHT-library.html"
+    if (!$library.Length) { throw 'Empty Rust standard library notices' }
     $version = $packages[0].version
     if ($version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Unsupported release version' }
     $tag = "v$version"
@@ -30,9 +45,10 @@ try {
     foreach ($guide in 'development','handoff','live','protocol','simulation','release') {
         $include += @("docs/$guide.md", "docs/$guide.zh-CN.md")
     }
-    if (Test-Path -LiteralPath LICENSE -PathType Leaf) { $include += 'LICENSE' }
-    else { Write-Warning 'LICENSE is missing. Local/Dry Run packaging only.' }
+    $include += @('LICENSE', 'THIRD-PARTY-NOTICES.txt')
     foreach ($rel in $include) { Copy-Item -LiteralPath $rel -Destination "$stage/$rel" }
+    Copy-Item -LiteralPath $library.FullName -Destination $stage
+    $include += $library.Name
     Copy-Item -LiteralPath $Executable -Destination "$stage/pairtern.exe"
     $zip = Join-Path $out "$name.zip"
     Compress-Archive -Path "$stage/*" -DestinationPath $zip

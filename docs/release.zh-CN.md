@@ -13,6 +13,10 @@
 
 在 GitHub 的 Actions → PairTern Release → Run workflow 选择 main。演练时保持 dry_run 开启，确认框留空。下载保留一天的产物，核对 ZIP 与 SHA256SUMS.txt。演练不登录 AI、不调用模型、不改变计费、不写标签或发布记录。
 
-未来获得正式发布授权后，先确定并提交 LICENSE，审查包内容，同步更新 Cargo.toml、Cargo.lock 和 CHANGELOG 对应版本段落。关闭 dry_run 并输入带 v 前缀的准确版本号。独立发布任务核对 main 仍指向已验证提交，遇到已有标签则停止。发布目标为该提交的完整 SHA，带后缀的版本标为预发布。公开附件仅含 ZIP 与校验文件。发布中断时先人工核对已有标签及草稿，不移动已有标签。
+演练和正式打包都检查 Cargo.toml 的 MIT 声明、LICENSE 标准正文及署名，以及 THIRD-PARTY-NOTICES.txt 与锁定依赖是否一致。ZIP 还包含固定版本 Rust 编译器附带的 COPYRIGHT-library.html。再次分发二进制文件时请一并保留这三份文件。
+
+变更依赖时，先核对上游许可文件及附加声明。在仓库根目录运行 `./scripts/dependency-notices.ps1` 预览全文（可追加相同的离线参数），复核后以 UTF-8 保存到 THIRD-PARTY-NOTICES.txt。遇到未识别的许可表达式时需要人工复核。升级编译器时也要重新检查 Rust 声明。
+
+未来获得正式发布授权后，审查包内容，同步更新 Cargo.toml、Cargo.lock 和 CHANGELOG 对应版本段落。关闭 dry_run 并输入带 v 前缀的准确版本号。独立发布任务核对 main 仍指向已验证提交，遇到已有标签则停止。发布目标为该提交的完整 SHA，带后缀的版本标为预发布。公开附件仅含 ZIP 与校验文件。发布中断时先人工核对已有标签及草稿，不移动已有标签。
 
 使用二进制包时，解压后将 ptern.cmd 和 pairtern.exe 放在一起，运行 ./pairtern.exe --help。其他指南中的源码编译步骤适用于完整仓库。CI 无法证明真实厂商服务可用。

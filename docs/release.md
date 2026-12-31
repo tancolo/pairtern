@@ -13,6 +13,10 @@ On GitHub, CI runs on pushes to main, pull requests targeting main and manual ru
 
 For a rehearsal, select Actions → PairTern Release → Run workflow on main. Leave dry_run enabled and confirmation blank. Download the one-day artifact. Compare the ZIP hash with SHA256SUMS.txt. No accounts, AI calls, billing changes or release writes are needed.
 
-For a future authorized publication, first approve and commit LICENSE, review the package contents and update Cargo.toml, Cargo.lock and the matching CHANGELOG section together. Disable dry_run and type the exact v-prefixed version. A separate job checks the tested commit is still main and refuses existing tags before creating a GitHub Release targeting that SHA. Versions with a suffix are prereleases. Only the ZIP and checksum are published. If publishing is interrupted, inspect tags and drafts manually before any retry. Never move an existing tag.
+Both rehearsal and publication require the MIT declaration in Cargo.toml, the standard LICENSE with the project attribution, and THIRD-PARTY-NOTICES.txt matching the locked crates. The ZIP also includes COPYRIGHT-library.html from the pinned Rust compiler. Keep all three files when redistributing the binary.
+
+After dependency changes, review the upstream license files, including any additional notices. Run `./scripts/dependency-notices.ps1` from the repository root to preview the text (add the same offline option if needed). Save the reviewed output as UTF-8 in THIRD-PARTY-NOTICES.txt. Unrecognized license expressions require manual review. Check the Rust notices again when upgrading the compiler.
+
+For a future authorized publication, review the package contents and update Cargo.toml, Cargo.lock and the matching CHANGELOG section together. Disable dry_run and type the exact v-prefixed version. A separate job checks the tested commit is still main and refuses existing tags before creating a GitHub Release targeting that SHA. Versions with a suffix are prereleases. Only the ZIP and checksum are published. If publishing is interrupted, inspect tags and drafts manually before any retry. Never move an existing tag.
 
 For binary use, extract the ZIP, keep ptern.cmd beside pairtern.exe and run ./pairtern.exe --help. Build instructions in the other guides apply to a source checkout. The CI checks do not establish live provider availability.
