@@ -10,10 +10,12 @@ This guide documents both the **Rust library API** and the **`ptern handoff` CLI
 
 ## CLI Interface (`ptern handoff`)
 
-All handoff CLI operations resolve `.pairtern/` under the current working directory (`cwd`), read caller identity strictly from `CODEX_THREAD_ID` via `pairtern::trusted::OriginBinding::resolve` (with no CLI override flag and no default identity), and emit a **single JSON object** to stdout.
+All handoff CLI operations resolve `.pairtern/` under the current working directory (`cwd`) by default, or under an optional explicit stable private root supplied via `--store-root <DIR>` (accepted before or after the subcommand; relative paths, UNC paths, traversal, symlinks, junctions, and reparse points are rejected with exit code `2` and zero writes). Caller identity is read strictly from `CODEX_THREAD_ID` via `pairtern::trusted::OriginBinding::resolve` (with no CLI override flag and no default identity; offline `handoff pack` and `handoff doctor --print-profile` do not require `CODEX_THREAD_ID`), and every handoff subcommand emits a **single JSON object** to stdout.
 
 ### Subcommands
 
+- `ptern handoff doctor [--print-profile]`: checks pinned executables, context isolation, and confirmed AGY CLI version without querying login, account, usage, quota, or available models. With `--print-profile`, outputs candidate paths and SHA-512/SHA-256 hashes (plus version only when matching an existing pin) without auto-trusting, saving `live.json`, or executing unknown programs.
+- `ptern handoff worktree`: runs one bounded Gemini turn in a clean exclusive real linked Git worktree verified via fixed read-only Git (`--no-optional-locks`, `core.fsmonitor=false`) and independent bounded snapshots; delivers a `pairtern.worktree.summary.v2` summary with bounded redacted native facts (`independent_proof: false`, `claims_final_verification: false`), or a safe failure code plus bounded `failure_details` behind `claim`/`evidence` while notifications remain fixed identifiers only.
 - `ptern handoff start <correct|flawed|failure>`: delegates strictly to Windows `pairtern::native::start` (rejected on non-Windows; never falls back to `MockHost`). Real host sending is currently disabled by policy, so preflight rejects with exit code `1` and zero writes. If a delivery is created and host notification is not accepted (for example `LaunchBlocked`), the command preserves `run_id`, delivery records, and notification receipt state and exits `1`.
 - `ptern handoff inspect <RUN_ID>`: read-only verification via `inspect_handoff_notification` without resending.
 - `ptern handoff claim <RUN_ID>`: exclusive claim via `claim_handoff`; only the first successful claim emits `claim_receipt`.

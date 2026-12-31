@@ -43,7 +43,9 @@ cargo clippy --release --frozen --all-targets -- -D warnings
 cargo test --release --frozen
 ```
 
-可用 `cargo test --frozen --test handoff` 单独运行[交接 API](handoff.zh-CN.md) 集成测试。测试覆盖并发认领、回执冲突、运行中断和 ACK 前记录被改动等情况，使用隔离工作区，无需 AI 账号。
+若使用本地离线依赖配置（例如 `.local/offline.toml` 与 `.local/vendor`），请在上述每条 `cargo build`、`cargo clippy`、`cargo test` 命令中加上 `--config .local/offline.toml`。
+
+可用 `cargo test --frozen --test m38b` 运行 M3.8-B 离线测试（覆盖无账号配置与版本固定、只读 Git 工作树等价性、脱敏原生事实、失败详情以及 `--store-root` / `doctor --print-profile`），或用 `cargo test --frozen --test handoff` 单独运行[交接 API](handoff.zh-CN.md) 集成测试。全部测试均使用离线夹具，不调用真实 CLI/模型，也不执行外部 Git 写入。
 
 ## 使用两个命令名
 
@@ -160,8 +162,8 @@ PairTern 纯离线校验上述绑定关系、路径安全与变更范围、独�
 
 ### 两阶段流程
 
-1. **第一阶段——捕获（`pairtern::native::capture_agy`）**：可信宿主机传入已批准的固定绝对路径 `agy.exe`、其 128 位小写 SHA-512 摘要、已批准且存在的绝对路径工作树 `cwd`、一条有界非空提示词以及 `1..=2700` 秒超时时间。PairTern 校验受信任路径（拒绝相对路径段、符号链接、联接点与重解析点），校验 SHA-512 并在启动期间持续持有只读共享（`FILE_SHARE_READ`）文件句柄，随后不经 Shell 直接启动进程，固定使用模型 `gemini-4-neon-high`、参数 `--no-server --sandbox --disable-slash-commands --settings <JSON> --model gemini-4-neon-high --print-timeout 0 --input-format stream-json --output-format stream-json`、工作区设置（`useG1Credits: false`、`modelProvider: ""`、`allowNonWorkspaceAccess: false`、`enableTerminalSandbox: true`、`disableSlashCommands: true`、`permissions.deny: ["read_url(*)","execute_url(*)","mcp(*)","download_url(*)"]`，无审批绕过）与白名单干净环境变量（绝不透传宿主环境中的密钥），并通过 `stdin` 发送恰好一条换行分隔的 JSON 用户事件后立即关闭输入流（EOF）。只有在有界并发管道读写完成、退出码为 `0`、`stderr` 无异常关键字（`AGY_ERROR`、`denied`、`timeout`、`failure` 等）且通过复用 H3 严格流校验（绑定首个 `init` 提供的规范非全零会话 UUID，要求精确 `model`、`cwd`、`permission_mode == "request-review"` 及非空字符串 `result.response`）后，才原样返回捕获的 NDJSON 字符串。
-2. **第二阶段——独立评估与通知意图桥接（`pairtern::execution::CapturedTurn`）**：捕获成功后，宿主机独立检查工作树以收集实际 `changed` 路径并独立运行验证命令（`checks`），随后通过 `CapturedTurn::parse(model, cwd, &ndjson)` 绑定精确事件流与会话，并桥接到 `Evidence`、`assess` 和 `prepare_success_notification_intent`。`capture_agy` 与 `CapturedTurn` 均不会伪造检查结果、变更路径、审批结论或队列回执；通知落盘与实际发送仍通过现有宿主机路径完成，不会自动发送。
+1. **第一阶段——捕获（`pairtern::native::capture_agy`）**：可信宿主机传入已批准的固定绝对路径 `agy.exe`、其 128 位小写 SHA-512 摘要、已批准且存在的绝对路径工作树 `cwd`、一条有界非空提示词以及 `1..=2700` 秒超时时间。PairTern 校验受信任路径（拒绝相对路径段、符号链接、联接点与重解析点），校验 SHA-512 并在启动期间持续持有只读共享（`FILE_SHARE_READ`）文件句柄，随后不经 Shell 直接启动进程，固定使用模型 `gemini-4-neon-high`、参数 `--no-server --sandbox --disable-slash-commands --settings <JSON> --model gemini-4-neon-high --print-timeout 0 --input-format stream-json --output-format stream-json`、工作区设置（`useG1Credits: false`、`modelProvider: ""`、`allowNonWorkspaceAccess: false`、`enableTerminalSandbox: true`、`disableSlashCommands: true`、`permissions.deny: ["read_url(*)","execute_url(*)","mcp(*)","download_url(*)"]`，无审批绕过）与白名单干净环境变量（绝不透传宿主环境中的密钥），并通过 `stdin` 发送恰好一条换行分隔的 JSON 用户事件后立即关闭输入流（EOF）。在工作树模式下已移除宽泛的 `stderr` 子串拦截，同时继续强制有界 UTF-8 管道读取、超时、退出码 `0`、结构化流错误、良性元数据计数（拒绝歧义控制事件或字段），以及复用 H3 严格流校验（绑定首个 `init` 提供的规范非全零会话 UUID，要求精确 `model`、`cwd`、`permission_mode == "request-review"` 及非空字符串 `result.response`）。
+2. **第二阶段——独立评估、原生事实与只读 Git 工作树核验（`pairtern::execution::CapturedTurn`、`pairtern::observation`、`pairtern::git_worktree`）**：捕获成功后，`handoff worktree` 将固定只读 Git（`--no-optional-locks`、`-c core.fsmonitor=false`）身份/状态与独立有界文件系统快照做等价核验，通过 `pairtern::observation::extract_native_observation` 提取受限脱敏原生事实（不做 PowerShell 拆分，不做构建/测试分类，`claims_final_verification: false`），再经 `CapturedTurn::parse` 与 `assess` 完成评估。`capture_agy`、`observation` 与 `CapturedTurn` 均绝不伪造独立验证、审批结论或队列回执。
 
 ### 宿主机职责
 

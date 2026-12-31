@@ -10,10 +10,12 @@
 
 ## CLI 接口（`ptern handoff`）
 
-所有交接 CLI 操作均以当前工作目录（`cwd`）作为 `.pairtern/` 根目录，严格从环境变量 `CODEX_THREAD_ID` 经 `pairtern::trusted::OriginBinding::resolve` 解析来源上下文（不支持参数覆盖或默认身份），并在标准输出返回**单个 JSON 对象**。
+所有交接 CLI 操作默认以当前工作目录（`cwd`）作为 `.pairtern/` 根目录，也可通过可选的 `--store-root <DIR>` 显式指定稳定私人存储根目录（子命令前后均可传入；相对路径、UNC 路径、路径穿越、符号链接、联接点与重解析点均以退出码 `2` 零写入拒绝）。来源身份严格从环境变量 `CODEX_THREAD_ID` 经 `pairtern::trusted::OriginBinding::resolve` 解析（不支持参数覆盖或默认身份；离线的 `handoff pack` 与 `handoff doctor --print-profile` 无需 `CODEX_THREAD_ID`），并在标准输出返回**单个 JSON 对象**。
 
 ### 子命令
 
+- `ptern handoff doctor [--print-profile]`：仅核验固定摘要的可执行文件、上下文隔离与已确认的 AGY CLI 版本，绝不查询登录态、账号、用量、配额或可用模型。加上 `--print-profile` 仅输出候选路径与 SHA-512/SHA-256 哈希（仅匹配已有固定摘要时显示版本），不自动信任、不保存 `live.json`，也绝不执行未知程序。
+- `ptern handoff worktree`：在经固定只读 Git（`--no-optional-locks`、`core.fsmonitor=false`）与独立有界快照校验的干净独占真实链接 Git 工作树中运行单次受限 Gemini 回合；成功文件交付写入 `pairtern.worktree.summary.v2` 受限脱敏原生事实（`independent_proof: false`、`claims_final_verification: false`），失败时在 `claim`/`evidence` 之后记录安全错误码及受限 `failure_details`，而队列通知始终仅含固定标识符。
 - `ptern handoff start <correct|flawed|failure>`：仅委托 Windows `pairtern::native::start`（非 Windows 直接拒绝，禁止回退到 `MockHost`）。当前真实发送未启用，启动前策略预检直接以退出码 `1` 拒绝且零写入。若交付已落盘但宿主通知未被接受（例如 `LaunchBlocked`），则保留 `run_id`、交付记录与回执状态并以退出码 `1` 返回。
 - `ptern handoff inspect <RUN_ID>`：通过 `inspect_handoff_notification` 只读核验持久化通知与运行状态，绝不重发。
 - `ptern handoff claim <RUN_ID>`：通过 `claim_handoff` 独占认领已交付运行；仅首次成功认领时输出 `claim_receipt`。

@@ -23,7 +23,7 @@ PairTern 仅作为**单一二进制文件**（`pairtern.exe`）交付，**不提
 
 ## 3. 存储布局与文件系统安全
 
-记录存储在本地 `<base_path>/.pairtern/runs/<run_id>/` 下（CLI 使用当前工作目录作为 `<base_path>`；库 API 显式接收 `<base_path>`）。
+记录存储在本地 `<base_path>/.pairtern/runs/<run_id>/` 下（CLI 默认使用当前工作目录作为 `<base_path>`，也可通过 `--store-root <DIR>` 显式指定绝对私人目录；库 API 显式接收 `<base_path>`）。
 
 每个运行目录最多包含五个不可变 JSON 文件：
 1. `run.json`
@@ -137,8 +137,8 @@ PairTern 仅作为**单一二进制文件**（`pairtern.exe`）交付，**不提
 支持的命令（全部严格只读，绝不创建或修改任何目录或记录）：
 
 - `pairtern --help`（或 `ptern --help`）：显示用法与退出码说明。
-- `pairtern status <RUN_ID>`（或 `ptern status <RUN_ID>`）：查看单个运行的推导状态、标识、结论、ACK 状态及可执行建议。
-- `pairtern pending`（或 `ptern pending`）：按确定性顺序输出所有未完成及不一致的运行。
+- `pairtern [--store-root <DIR>] status <RUN_ID>`（或 `ptern [--store-root <DIR>] status <RUN_ID>`）：查看单个运行的推导状态、标识、结论、ACK 状态及可执行建议。
+- `pairtern [--store-root <DIR>] pending`（或 `ptern [--store-root <DIR>] pending`）：按确定性顺序输出所有未完成及不一致的运行。
 
 - `pairtern pending --summary` 输出单个 JSON 对象，含待办总数 `total`、各状态数量 `by_state` 和不一致标志 `has_inconsistent`。仅列出实际存在的待办状态，省略已完成任务及所有标识符。不一致条目仍计数，退出码为 1。查询错误与 `--json` 相同，两种格式不能混用。
 - `pairtern pending --json` 在标准输出返回一个 JSON 对象。空目录返回 `{"entries":[],"has_inconsistent":false}`。不传选项时保留原有文本格式。

@@ -23,7 +23,7 @@ PairTern ships as a **single binary** (`pairtern.exe`) with **no second binary**
 
 ## 3. Storage Layout and Filesystem Safety
 
-Records are stored locally under `<base_path>/.pairtern/runs/<run_id>/` (the CLI uses the current working directory as `<base_path>`; library APIs take `<base_path>` explicitly).
+Records are stored locally under `<base_path>/.pairtern/runs/<run_id>/` (the CLI uses the current working directory as `<base_path>` by default, or an explicit absolute private directory when `--store-root <DIR>` is passed; library APIs take `<base_path>` explicitly).
 
 Each run directory holds up to five immutable JSON files:
 1. `run.json`
@@ -137,8 +137,8 @@ State is derived strictly from the actual validated records on disk:
 Supported commands (all strictly read-only; never create or modify directories or records):
 
 - `pairtern --help` (or `ptern --help`): display usage and exit codes.
-- `pairtern status <RUN_ID>` (or `ptern status <RUN_ID>`): inspect a single run's derived state, IDs, resolution, ACK state, and actionable next step.
-- `pairtern pending` (or `ptern pending`): list all incomplete and inconsistent runs sorted deterministically.
+- `pairtern [--store-root <DIR>] status <RUN_ID>` (or `ptern [--store-root <DIR>] status <RUN_ID>`): inspect a single run's derived state, IDs, resolution, ACK state, and actionable next step.
+- `pairtern [--store-root <DIR>] pending` (or `ptern [--store-root <DIR>] pending`): list all incomplete and inconsistent runs sorted deterministically.
 
 - `pairtern pending --summary` emits a single JSON object with `total`, `by_state` and `has_inconsistent`. Counts include only states present in the pending list. Completed runs and identifiers are omitted. Inconsistent entries remain counted with exit code 1. The query errors match `--json`. Choose one format.
 - `pairtern pending --json` produces one JSON object on stdout. Empty stores return `{"entries":[],"has_inconsistent":false}`. The default text format is unchanged.
