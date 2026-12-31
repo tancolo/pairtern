@@ -1,0 +1,102 @@
+name: PairTern Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate and package only (no tag or release)'
+        required: true
+        type: boolean
+        default: true
+      confirmation:
+        description: 'For publication only, type v followed by the Cargo version'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pairtern-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      tag: ${{ steps.package.outputs.tag }}
+      digest: ${{ steps.package.outputs.digest }}
+    steps:
+      - name: Require main
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Select main' }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Run full CI and verify extracted ZIP
+        id: package
+        shell: pwsh
+        run: ./scripts/ci.ps1 -Package
+      - name: Require explicit publication approval and license
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          if (!$env:TAG -or $env:CONFIRMATION -cne $env:TAG) { throw 'Confirm the exact version tag' }
+          if (!(Test-Path LICENSE -PathType Leaf) -or !(Get-Content -Raw LICENSE).Trim()) {
+            throw 'Approve and commit LICENSE before publication'
+          }
+      - name: Store the verified package for one day
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pairtern-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.assets }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: ${{ success() && !inputs.dry_run && github.ref == 'refs/heads/main' && inputs.confirmation == needs.verify.outputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          merge-multiple: true
+          path: assets
+      - name: Tag the verified commit and publish its exact assets
+        working-directory: assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          [[ "$CONFIRMATION" == "$TAG" && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          zip="pairtern-$TAG-windows-x86_64-msvc.zip"
+          [[ -s "$zip" && -s notes.md && "$(cat SHA256SUMS.txt)" == "$DIGEST  $zip" ]]
+          sha256sum --check SHA256SUMS.txt
+          api="repos/$GITHUB_REPOSITORY/git/ref"
+          [[ "$(gh api "$api/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # Create only: GitHub rejects an existing tag. Never force or move one.
+          gh api --method POST "${api}s" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" --silent
+          [[ "$(gh api "$api/tags/$TAG" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          gh release create "$TAG" "$zip" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "PairTern $TAG" --notes-file notes.md "${flags[@]}"
