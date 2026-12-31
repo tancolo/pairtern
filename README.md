@@ -60,4 +60,10 @@ Look for `ack_pending`. The decision is already saved, so only the acknowledgmen
 
 `status`, `pending`, and `--help` are read-only. See the [simulation guide](docs/simulation.md) for the files written by `simulate`, the [protocol](docs/protocol.md) for record formats, the [live & worktree guide](docs/live.md) for real Windows handoffs, and the [development guide](docs/development.md) for builds and tests.
 
-See [Windows CI and release rehearsals](docs/release.md). Public distribution awaits a license decision.
+See [Windows CI and release rehearsals](docs/release.md).
+
+## License
+
+PairTern is distributed under the [MIT License](LICENSE). Copyright (c) 2026 tancolo.
+
+See [third-party notices](THIRD-PARTY-NOTICES.txt) for Rust dependencies. The Windows ZIP also includes the Rust standard library notices in `COPYRIGHT-library.html`. Keep these files with redistributed binaries. External AI CLIs are installed separately and remain subject to their own terms.

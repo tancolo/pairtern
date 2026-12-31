@@ -60,4 +60,10 @@ ptern pending
 
 `status`、`pending` 和 `--help` 均为只读命令。请参阅[模拟交付指南](docs/simulation.zh-CN.md)了解 `simulate` 写入的文件，参阅[交接协议](docs/protocol.zh-CN.md)了解记录格式，参阅[真实开发与工作树指南](docs/live.zh-CN.md)了解真实交接流程，或参阅[开发指南](docs/development.zh-CN.md)了解构建与测试步骤。
 
-参阅 [Windows 自动检查与发布演练](docs/release.zh-CN.md)。公开分发前仍需确定许可证。
+参阅 [Windows 自动检查与发布演练](docs/release.zh-CN.md)。
+
+## 许可证
+
+PairTern 采用 [MIT 许可证](LICENSE)。Copyright (c) 2026 tancolo。
+
+Rust 依赖的许可与版权信息见[第三方声明](THIRD-PARTY-NOTICES.txt)。Windows ZIP 另附 Rust 标准库版权说明 `COPYRIGHT-library.html`。再次分发二进制文件时请一并保留这些文件。各厂商的 AI CLI 需另行安装，适用各自的条款。
