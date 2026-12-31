@@ -518,6 +518,9 @@ fn successful_worktree_execution_binds_task_verifies_changes_and_completes_hando
     assert_eq!(summary.model, TEST_MODEL);
     assert_eq!(summary.baseline_digest, persisted_task.baseline_digest);
     assert_ne!(summary.after_digest, summary.baseline_digest);
+    assert!(summary.native_observation.untrusted_native_observation);
+    assert!(!summary.native_observation.independent_proof);
+    assert!(!summary.native_observation.claims_final_verification);
     assert_eq!(summary.changes.len(), 2);
 
     assert_eq!(summary.changes[0].path, "src/lib.rs");
@@ -608,6 +611,14 @@ fn out_of_scope_change_records_safe_failure_delivery() {
     };
     assert!(dev.proposal.is_none());
     assert_eq!(dev.failure.as_deref(), Some("out_of_scope_change"));
+    let details = dev
+        .failure_details
+        .expect("bounded failure details behind claim/evidence");
+    assert_eq!(details.stage, "scope_check");
+    assert_eq!(details.validated_session.as_deref(), Some(AGY_SESSION_UUID));
+    assert_eq!(details.offending_paths, vec!["src/unapproved.rs"]);
+    assert!(details.baseline_digest.is_some());
+    assert!(details.observed_digest.is_some());
 
     // Failed delivery rejects Accepted and requires FailureExplained.
     assert!(
@@ -808,6 +819,7 @@ fn duplicate_run_reservation_blocks_worker_and_stream_tampering_fails_safely() {
     let UntrustedDeliveryEvidence::Development(dev) = ev.untrusted_evidence else {
         panic!();
     };
+    assert!(dev.proposal.is_none());
     assert_eq!(dev.failure.as_deref(), Some("provider_binding"));
 
     // Second attempt reusing the same run_id must fail reservation BEFORE running worker or send.
@@ -831,4 +843,46 @@ fn duplicate_run_reservation_blocks_worker_and_stream_tampering_fails_safely() {
     assert!(dup_res.is_err());
     assert_eq!(dup_capture_calls.load(Ordering::SeqCst), 0);
     assert_eq!(dup_send_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn snapshot_only_fallback_stays_conservative_for_unverified_cache_files() {
+    let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
+    let fx = TempFixture::new("fallback-conservative");
+    let (store_base, worktree, _gitdir) = fx.create_disjoint_linked_worktree();
+    let req = parse_worktree_request(
+        json!({
+            "worktree": worktree.to_str().unwrap(),
+            "prompt": "edit src/lib.rs",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let run_id = generate_unique_run_id().unwrap();
+    let report = execute_worktree_with_deps(
+        &store_base,
+        &origin,
+        run_id.clone(),
+        &req,
+        TEST_MODEL,
+        |cwd, _, _| {
+            fs::write(cwd.join("src").join("lib.rs"), "pub fn ok() -> u32 { 2 }\n").unwrap();
+            fs::create_dir_all(cwd.join("__pycache__")).unwrap();
+            fs::write(cwd.join("__pycache__").join("unit.pyc"), b"\x00\x01").unwrap();
+            Ok(valid_ndjson_stream(cwd.to_str().unwrap(), "request-review"))
+        },
+        |_| TransportObservation::CleanExit,
+    )
+    .unwrap();
+    assert_eq!(report.delivery_outcome, DeliveryOutcome::Failure);
+    let grant = claim_handoff(&store_base, origin.context(), &run_id).unwrap();
+    let ev = load_review_evidence(&store_base, origin.context(), &grant.claim_receipt).unwrap();
+    let UntrustedDeliveryEvidence::Development(dev) = ev.untrusted_evidence else {
+        panic!();
+    };
+    assert!(dev.proposal.is_none());
+    assert_eq!(dev.failure.as_deref(), Some("out_of_scope_change"));
 }

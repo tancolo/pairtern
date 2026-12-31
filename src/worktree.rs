@@ -1,9 +1,18 @@
 //! Bounded Windows linked-worktree execution integrated with existing H4 handoff protocol.
 use super::{live, trusted_path};
 use crate::{
-    Digest, HandoffStartReport, HostError, RunId, compute_sha256_digest,
-    development::{self, Job, MAX_ANSWER, MAX_PROMPT, Proposal},
-    execution::{CapturedTurn, ExecutionError},
+    Digest, HandoffStartReport, HostError, RunId, STORE_DIR_NAME, compute_sha256_digest,
+    development::{
+        self, FAILURE_DETAILS_SCHEMA, FailureDetails, Job, MAX_ANSWER, MAX_FAILURE_OFFENDING_PATHS,
+        MAX_PROMPT, Proposal, WorkerFailure,
+    },
+    execution::{CapturedTurn, ExecutionError, extract_validated_init_session},
+    git_worktree::{
+        GitCommandRunner, GitIgnoredEvidence, GitWorktreeIdentity, RealReadOnlyGitRunner,
+        query_git_status, verify_git_linked_identity,
+        verify_git_snapshot_equivalence_with_baseline_ignored,
+    },
+    observation::{NativeObservationSummary, extract_native_observation},
     trusted::{OriginBinding, TransportObservation, VerifiedQueueRequest},
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -12,16 +21,20 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub const WORKTREE_TASK_SCHEMA: &str = "pairtern.worktree.task.v1";
-pub const WORKTREE_SUMMARY_SCHEMA: &str = "pairtern.worktree.summary.v1";
+pub const WORKTREE_SUMMARY_SCHEMA_V1: &str = "pairtern.worktree.summary.v1";
+pub const WORKTREE_SUMMARY_SCHEMA_V2: &str = "pairtern.worktree.summary.v2";
+pub const WORKTREE_SUMMARY_SCHEMA: &str = WORKTREE_SUMMARY_SCHEMA_V2;
 pub const CHECK_UTF8_NONEMPTY_NO_NUL: &str = "changed_files_utf8_nonempty_no_nul";
 pub const CHECK_WORKTREE_STABLE: &str = "worktree_snapshot_stable";
+pub const CHECK_GIT_LINKED_EQUIVALENT: &str = "git_linked_worktree_equivalent";
 
+const LOCKS_DIR_NAME: &str = "locks";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 2700;
@@ -34,9 +47,6 @@ const MAX_SNAPSHOT_FILES: usize = 4096;
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const DUP_KEY_MARKER: &str = "duplicate_json_key";
-const MAX_RECORDED_COMMANDS: usize = 16;
-const MAX_COMMAND_SUMMARY_BYTES: usize = 160;
-const MAX_RESPONSE_EXCERPT_BYTES: usize = 512;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "clock$", "conin$", "conout$", "com0", "com1", "com2", "com3",
@@ -86,6 +96,8 @@ pub struct VerifiedWorktree {
     pub canonical_cwd_str: String,
     pub canonical_gitdir: PathBuf,
     pub baseline: WorktreeSnapshot,
+    pub git_identity: Option<GitWorktreeIdentity>,
+    pub baseline_ignored: GitIgnoredEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,80 +118,10 @@ pub struct CheckSummary {
     pub passed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EngineeringVerificationState {
-    FileDeliveryOnly,
-    NativeVerificationSucceeded,
-    Blocked,
-    FailedOrInconclusive,
-}
-
+/// Historical v1 worktree summary kept readable for backward compatibility with existing records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NativeCommandOutcome {
-    pub step_index: u64,
-    pub tool: String,
-    pub kind: String,
-    pub command_summary: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tests_passed: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tests_failed: Option<u64>,
-    pub bypass_sandbox_requested: bool,
-    pub counted_as_verification: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail_code: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeCommandCounts {
-    pub total: usize,
-    pub build: usize,
-    pub test: usize,
-    pub build_and_test: usize,
-    pub other: usize,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub blocked: usize,
-    pub inconclusive: usize,
-    pub bypass_requested: usize,
-    pub omitted: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResponseExcerpt {
-    pub untrusted: bool,
-    pub text: String,
-    pub truncated: bool,
-    pub original_bytes: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EngineeringVerificationSummary {
-    pub untrusted_native_observation: bool,
-    pub independent_proof: bool,
-    pub state: EngineeringVerificationState,
-    pub reason: String,
-    pub observed_build_succeeded: bool,
-    pub observed_tests_succeeded: bool,
-    pub sandbox_bypass_requested: bool,
-    pub commands: NativeCommandCounts,
-    pub command_outcomes: Vec<NativeCommandOutcome>,
-    pub command_outcomes_truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub final_response_excerpt: Option<ResponseExcerpt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorktreeDeliverySummary {
+pub struct LegacyWorktreeDeliverySummaryV1 {
     pub schema: String,
     pub worktree: String,
     pub session: String,
@@ -191,7 +133,63 @@ pub struct WorktreeDeliverySummary {
     pub checks: Vec<CheckSummary>,
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engineering_verification: Option<EngineeringVerificationSummary>,
+    pub engineering_verification: Option<serde_json::Value>,
+}
+
+/// Version 2 worktree delivery summary carrying bounded, redacted native observation facts
+/// without inferring or claiming final verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeDeliverySummary {
+    pub schema: String,
+    pub worktree: String,
+    pub session: String,
+    pub model: String,
+    pub baseline_digest: String,
+    pub after_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    pub allowed: Vec<String>,
+    pub changes: Vec<ChangedFileSummary>,
+    pub checks: Vec<CheckSummary>,
+    pub note: String,
+    pub native_observation: NativeObservationSummary,
+}
+
+/// Version-aware parser output keeping historical v1 summaries readable alongside v2 summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedWorktreeSummary {
+    V1(LegacyWorktreeDeliverySummaryV1),
+    V2(WorktreeDeliverySummary),
+}
+
+/// Parses either a historical `pairtern.worktree.summary.v1` record or a new
+/// `pairtern.worktree.summary.v2` record strictly without duplicate keys.
+pub fn parse_worktree_summary(json: &str) -> Result<ParsedWorktreeSummary, &'static str> {
+    let trimmed = json.trim_start_matches([' ', '\t', '\r', '\n']);
+    if !trimmed.starts_with('{') {
+        return Err("invalid_summary");
+    }
+    let mut dup_de = serde_json::Deserializer::from_str(json);
+    NoDupKeysJsonSeed
+        .deserialize(&mut dup_de)
+        .map_err(|_| "invalid_summary")?;
+    dup_de.end().map_err(|_| "invalid_summary")?;
+
+    let raw: serde_json::Value = serde_json::from_str(json).map_err(|_| "invalid_summary")?;
+    let schema = raw
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("invalid_summary")?;
+    match schema {
+        WORKTREE_SUMMARY_SCHEMA_V1 => serde_json::from_str::<LegacyWorktreeDeliverySummaryV1>(json)
+            .map(ParsedWorktreeSummary::V1)
+            .map_err(|_| "invalid_summary"),
+        WORKTREE_SUMMARY_SCHEMA_V2 => serde_json::from_str::<WorktreeDeliverySummary>(json)
+            .map(ParsedWorktreeSummary::V2)
+            .map_err(|_| "invalid_summary"),
+        _ => Err("unsupported_summary_schema"),
+    }
 }
 
 struct NoDupKeysJsonSeed;
@@ -353,7 +351,6 @@ fn validate_worktree_path_syntax(path: &str) -> Result<(), &'static str> {
     {
         return Err("invalid_request");
     }
-    // Reject colons after drive prefix (e.g., NTFS alternate data streams).
     if path.as_bytes().iter().skip(2).any(|&b| b == b':') {
         return Err("invalid_request");
     }
@@ -568,7 +565,6 @@ fn verify_worktree_git_file(
         return Err("worktree_not_linked");
     }
 
-    // If Git's standard worktree back-pointer exists, verify it points back to this worktree's .git file.
     let back_ptr = gitdir_canon.join("gitdir");
     match fs::symlink_metadata(&back_ptr) {
         Ok(_) => {
@@ -610,8 +606,30 @@ fn verify_worktree_git_file(
     Ok((gitdir_canon, git_file_digest))
 }
 
+fn ancestor_dirs_lower<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    for path in paths {
+        let mut cur = path;
+        while let Some(pos) = cur.rfind('/') {
+            cur = &cur[..pos];
+            if !cur.is_empty() {
+                dirs.insert(cur.to_ascii_lowercase());
+            }
+        }
+    }
+    dirs
+}
+
 fn collect_snapshot_files(
     wt_canon: &Path,
+) -> Result<(BTreeMap<String, String>, Digest), &'static str> {
+    collect_snapshot_files_with_ignored(wt_canon, None, None)
+}
+
+fn collect_snapshot_files_with_ignored(
+    wt_canon: &Path,
+    ignored: Option<&GitIgnoredEvidence>,
+    must_visit_dirs: Option<&BTreeSet<String>>,
 ) -> Result<(BTreeMap<String, String>, Digest), &'static str> {
     let mut files = BTreeMap::new();
     let mut seen_lower = BTreeSet::new();
@@ -665,11 +683,22 @@ fn collect_snapshot_files(
             };
 
             if meta.is_dir() {
+                if let Some(ign) = ignored
+                    && ign.is_ignored_dir(&rel)
+                    && must_visit_dirs.is_none_or(|mv| !mv.contains(&rel.to_ascii_lowercase()))
+                {
+                    continue;
+                }
                 if depth + 1 > MAX_SNAPSHOT_DEPTH {
                     return Err("worktree_limit_exceeded");
                 }
                 stack.push((entry_path, rel, depth + 1));
             } else if meta.is_file() {
+                if let Some(ign) = ignored
+                    && ign.is_ignored_file(&rel)
+                {
+                    continue;
+                }
                 if files.len() >= MAX_SNAPSHOT_FILES || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
                     return Err("worktree_limit_exceeded");
                 }
@@ -726,8 +755,7 @@ fn collect_snapshot_files(
 }
 
 /// Verifies that `worktree` is an existing linked Git worktree disjoint from `base`
-/// with a valid `.git` file `gitdir` pointer, and captures its baseline SHA-256 snapshot
-/// including pre-existing dirty and untracked files.
+/// with a valid `.git` file `gitdir` pointer, and captures its baseline SHA-256 snapshot.
 pub fn verify_linked_worktree(
     base: &Path,
     worktree: &Path,
@@ -749,7 +777,113 @@ pub fn verify_linked_worktree(
             digest,
             git_file_digest,
         },
+        git_identity: None,
+        baseline_ignored: GitIgnoredEvidence::default(),
     })
+}
+
+/// Verifies a clean, real linked Git worktree using trusted fixed read-only Git plus
+/// independent bounded filesystem hashing (required for new production worktree runs).
+pub fn verify_clean_linked_worktree_with_git(
+    base: &Path,
+    worktree: &Path,
+    git_runner: &dyn GitCommandRunner,
+) -> Result<VerifiedWorktree, &'static str> {
+    let base_canon = canonicalize_local_dir(base)?;
+    let wt_canon = canonicalize_local_dir(worktree)?;
+    if paths_overlap(&base_canon, &wt_canon) {
+        return Err("worktree_overlap");
+    }
+    let wt_str = wt_canon.to_str().ok_or("worktree_invalid")?.to_string();
+    let identity = verify_git_linked_identity(git_runner, &wt_canon, &base_canon)?;
+    let status = query_git_status(git_runner, &wt_canon)?;
+    if !status.is_clean() {
+        return Err("worktree_dirty");
+    }
+    let baseline_ignored = if status.has_ignore_rule_activity() {
+        GitIgnoredEvidence::default()
+    } else {
+        GitIgnoredEvidence::from_status(&status)
+    };
+    let (files, digest) =
+        collect_snapshot_files_with_ignored(&wt_canon, Some(&baseline_ignored), None)?;
+    Ok(VerifiedWorktree {
+        canonical_cwd: wt_canon,
+        canonical_cwd_str: wt_str,
+        canonical_gitdir: identity.canonical_git_dir.clone(),
+        baseline: WorktreeSnapshot {
+            files,
+            digest,
+            git_file_digest: identity.git_file_digest.clone(),
+        },
+        git_identity: Some(identity),
+        baseline_ignored,
+    })
+}
+
+/// Exclusive per-worktree lock held inside `<store_base>/.pairtern/locks/` (never inside the
+/// worktree or `.git`) so concurrent production runs cannot share the same linked tree.
+struct WorktreeLockGuard {
+    lock_path: PathBuf,
+}
+
+impl WorktreeLockGuard {
+    fn acquire(base_canon: &Path, wt_canon: &Path) -> Result<Self, &'static str> {
+        let store_dir = base_canon.join(STORE_DIR_NAME);
+        ensure_non_reparse_dir(&store_dir)?;
+        let locks_dir = store_dir.join(LOCKS_DIR_NAME);
+        ensure_non_reparse_dir(&locks_dir)?;
+
+        let wt_key = normalized_components(wt_canon)
+            .ok_or("worktree_invalid")?
+            .join("/");
+        let digest = compute_sha256_digest(wt_key.as_bytes());
+        let hex_prefix = digest
+            .as_str()
+            .strip_prefix("sha256:")
+            .unwrap_or(digest.as_str());
+        let lock_path = locks_dir.join(format!("wt-{}.lock", &hex_prefix[..32]));
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_file) => Ok(Self { lock_path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err("worktree_busy"),
+            Err(_) => Err("worktree_lock_failed"),
+        }
+    }
+}
+
+impl Drop for WorktreeLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn ensure_non_reparse_dir(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err("worktree_lock_failed");
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("worktree_lock_failed"),
+            }
+            let meta = fs::symlink_metadata(path).map_err(|_| "worktree_lock_failed")?;
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                return Err("worktree_lock_failed");
+            }
+            Ok(())
+        }
+        Err(_) => Err("worktree_lock_failed"),
+    }
 }
 
 fn verify_allowed_paths_in_worktree(
@@ -831,6 +965,7 @@ pub fn build_worker_prompt(
         text.push_str(path);
         text.push('\n');
     }
+    text.push_str("Constraints: never query or modify accounts, logins, subscriptions, billing, or quota; never authorize, request, forward, or perform any new spending, paid fallback, or purchases; if approval, permission, or payment is required, stop without retrying.\n");
     text.push_str("The host will independently verify file hashes, approved scope, nonempty UTF-8 content without NUL bytes, and snapshot stability after your turn.\n");
     text.push_str("Task:\n");
     text.push_str(&req.prompt);
@@ -885,1614 +1020,6 @@ fn extract_total_tokens(ndjson: &str) -> Option<u64> {
         .as_u64()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandKind {
-    Build,
-    Test,
-    BuildAndTest,
-    Other,
-    Ambiguous,
-}
-
-impl CommandKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Build => "build",
-            Self::Test => "test",
-            Self::BuildAndTest => "build_and_test",
-            Self::Other => "other",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutcomeStatus {
-    Succeeded,
-    Failed,
-    Blocked,
-    Inconclusive,
-    Running,
-}
-
-impl OutcomeStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Blocked => "blocked",
-            Self::Inconclusive => "inconclusive",
-            Self::Running => "running",
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct StepToolCache {
-    tool_name: String,
-    call_id: Option<String>,
-    command_line: Option<String>,
-    command_id: Option<String>,
-    bypass_sandbox: bool,
-}
-
-#[derive(Debug)]
-struct ObservedCommand {
-    step_index: u64,
-    started_seq: u64,
-    tool: &'static str,
-    kind: CommandKind,
-    command_summary: String,
-    status: OutcomeStatus,
-    exit_code: Option<i32>,
-    tests_passed: Option<u64>,
-    tests_failed: Option<u64>,
-    bypass_sandbox_requested: bool,
-    counted_as_verification: bool,
-    detail_code: Option<&'static str>,
-    raw_output_for_id_match: Option<String>,
-    call_id: Option<String>,
-    pending_rustc_test_target: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct RustTestSummary {
-    saw_summary: bool,
-    any_failed: bool,
-    total_passed: u64,
-    total_failed: u64,
-}
-
-fn is_file_mutating_tool(tool_name: &str) -> bool {
-    let lower = tool_name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "write_file"
-            | "write_to_file"
-            | "edit_file"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "create_file"
-            | "delete_file"
-            | "apply_patch"
-            | "patch_file"
-            | "update_file"
-            | "save_file"
-            | "move_file"
-            | "rename_file"
-    ) || lower.starts_with("write_")
-        || lower.starts_with("edit_")
-        || lower.starts_with("replace_")
-        || lower.starts_with("multi_replace_")
-        || lower.starts_with("create_")
-        || lower.starts_with("delete_")
-        || lower.starts_with("patch_")
-        || lower.starts_with("apply_")
-}
-
-fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> (String, bool) {
-    if s.len() <= max_bytes {
-        return (s.to_string(), false);
-    }
-    if max_bytes <= 3 {
-        return (".".repeat(max_bytes), true);
-    }
-    let budget = max_bytes - 3;
-    let mut end = 0;
-    for (idx, ch) in s.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > budget {
-            break;
-        }
-        end = next;
-    }
-    let prefix = s[..end].trim_end();
-    (format!("{prefix}..."), true)
-}
-
-fn is_secret_keyword(lower: &str) -> bool {
-    [
-        "secret",
-        "token",
-        "password",
-        "passwd",
-        "apikey",
-        "api_key",
-        "private_key",
-        "credential",
-        "authorization",
-        "access_key",
-        "bearer",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
-
-fn is_secret_token(tok: &str) -> bool {
-    let stripped = tok.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'
-        )
-    });
-    if stripped.is_empty() {
-        return false;
-    }
-    let lower = stripped.to_ascii_lowercase();
-    if is_secret_keyword(&lower) {
-        return true;
-    }
-    if [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "akia",
-        "xoxb-",
-        "xoxp-",
-        "aiza",
-        "ya29.",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-    {
-        return true;
-    }
-    if stripped.starts_with("eyJ")
-        && stripped.len() >= 20
-        && stripped.bytes().filter(|&b| b == b'.').count() == 2
-    {
-        return true;
-    }
-    false
-}
-
-fn is_secret_label(tok: &str) -> bool {
-    let lower = tok
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '['))
-        .to_ascii_lowercase();
-    if lower == "bearer" || lower == "basic" {
-        return true;
-    }
-    if lower.ends_with(':') || lower.ends_with('=') {
-        let key = lower.trim_end_matches([':', '=']);
-        return is_secret_keyword(key);
-    }
-    false
-}
-
-fn redact_and_normalize_text(raw: &str, strip_fenced_blocks: bool) -> (String, bool) {
-    let mut had_omitted_code = false;
-    let processed = if strip_fenced_blocks {
-        let mut out = String::with_capacity(raw.len());
-        let mut in_fence: Option<&str> = None;
-        for line in raw.lines() {
-            let trimmed = line.trim_start();
-            if let Some(fence) = in_fence {
-                if trimmed.starts_with(fence) {
-                    in_fence = None;
-                }
-                continue;
-            }
-            if trimmed.starts_with("```") {
-                in_fence = Some("```");
-                had_omitted_code = true;
-                out.push_str(" [CODE_OMITTED] ");
-                continue;
-            }
-            if trimmed.starts_with("~~~") {
-                in_fence = Some("~~~");
-                had_omitted_code = true;
-                out.push_str(" [CODE_OMITTED] ");
-                continue;
-            }
-            out.push_str(line);
-            out.push(' ');
-        }
-        out
-    } else {
-        raw.to_string()
-    };
-
-    let cleaned: String = processed
-        .chars()
-        .map(|c| {
-            if c.is_control() || c == '\t' || c == '\r' || c == '\n' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-
-    let mut tokens: Vec<&str> = Vec::new();
-    let mut redact_next = false;
-    for tok in cleaned.split_whitespace() {
-        if redact_next {
-            tokens.push("[REDACTED]");
-            redact_next = false;
-            continue;
-        }
-        if is_secret_label(tok) {
-            tokens.push("[REDACTED]");
-            redact_next = true;
-            continue;
-        }
-        if is_secret_token(tok) {
-            tokens.push("[REDACTED]");
-            continue;
-        }
-        tokens.push(tok);
-    }
-
-    (tokens.join(" "), had_omitted_code)
-}
-
-fn build_response_excerpt(raw: &str) -> ResponseExcerpt {
-    let original_bytes = raw.len();
-    let (sanitized, had_omitted_code) = redact_and_normalize_text(raw, true);
-    let (text, length_truncated) =
-        truncate_utf8_with_ellipsis(&sanitized, MAX_RESPONSE_EXCERPT_BYTES);
-    ResponseExcerpt {
-        untrusted: true,
-        text,
-        truncated: length_truncated || had_omitted_code,
-        original_bytes,
-    }
-}
-
-fn sanitize_command_summary(cmd: &str) -> String {
-    let (sanitized, _) = redact_and_normalize_text(cmd, false);
-    let (bounded, _) = truncate_utf8_with_ellipsis(&sanitized, MAX_COMMAND_SUMMARY_BYTES);
-    bounded
-}
-
-fn split_ps_statements(cmd: &str) -> Result<Vec<String>, ()> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut brace_depth: usize = 0;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            current.push(c);
-            if c == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    current.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            current.push(c);
-            if c == '`' && i + 1 < chars.len() {
-                current.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '\'' => {
-                in_single = true;
-                current.push(c);
-            }
-            '"' => {
-                in_double = true;
-                current.push(c);
-            }
-            '{' => {
-                brace_depth += 1;
-                current.push(c);
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                current.push(c);
-            }
-            '|' => {
-                // Any unquoted pipe `|` or fallback `||` is treated conservatively as ambiguous.
-                return Err(());
-            }
-            '&' if brace_depth == 0 && i + 1 < chars.len() && chars[i + 1] == '&' => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    statements.push(trimmed.to_string());
-                }
-                current.clear();
-                i += 2;
-                continue;
-            }
-            ';' | '\n' | '\r' if brace_depth == 0 => {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    statements.push(trimmed.to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(c),
-        }
-        i += 1;
-    }
-
-    if in_single || in_double || brace_depth != 0 {
-        return Err(());
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        statements.push(trimmed.to_string());
-    }
-    Ok(statements)
-}
-
-fn tokenize_ps_command(segment: &str) -> Result<Vec<String>, ()> {
-    let chars: Vec<char> = segment.chars().collect();
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            if c == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    current.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            } else {
-                current.push(c);
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if c == '`' && i + 1 < chars.len() {
-                current.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_double = false;
-            } else {
-                current.push(c);
-            }
-            i += 1;
-            continue;
-        }
-
-        match c {
-            '\'' => {
-                in_single = true;
-                in_token = true;
-            }
-            '"' => {
-                in_double = true;
-                in_token = true;
-            }
-            ch if ch.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            _ => {
-                current.push(c);
-                in_token = true;
-            }
-        }
-        i += 1;
-    }
-
-    if in_single || in_double {
-        return Err(());
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Ok(tokens)
-}
-
-fn is_benign_ps_setup(segment: &str) -> bool {
-    let lower = segment.trim().to_ascii_lowercase();
-    if lower.starts_with("$env:") && lower.contains('=') {
-        return true;
-    }
-    if lower.starts_with("$erroractionpreference") && lower.contains('=') {
-        return true;
-    }
-    let Ok(tokens) = tokenize_ps_command(segment) else {
-        return false;
-    };
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    matches!(first.to_ascii_lowercase().as_str(), "cd" | "set-location")
-}
-
-fn is_ps_exit_guard(segment: &str) -> bool {
-    let collapsed: String = segment
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let Some(rest) = collapsed.strip_prefix("if") else {
-        return false;
-    };
-    let Some((cond, body)) = rest.split_once('{') else {
-        return false;
-    };
-    let Some(body) = body.strip_suffix('}') else {
-        return false;
-    };
-    let cond = cond.trim();
-    let body = body.trim();
-    let is_fail_cond = matches!(
-        cond,
-        "($lastexitcode -ne 0)" | "(-not $?)" | "(!$?)" | "($? -eq $false)"
-    );
-    let is_exit_body = body.starts_with("exit ") || body == "exit" || body.starts_with("throw ");
-    is_fail_cond && is_exit_body
-}
-
-fn unwrap_ps_success_guard(segment: &str) -> Option<&str> {
-    let trimmed = segment.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("if") {
-        return None;
-    }
-    let open_brace = trimmed.find('{')?;
-    if !trimmed.ends_with('}') {
-        return None;
-    }
-    let cond_collapsed: String = trimmed[2..open_brace]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let is_ok_cond = matches!(
-        cond_collapsed.as_str(),
-        "($lastexitcode -eq 0)" | "($?)" | "($? -eq $true)"
-    );
-    if !is_ok_cond {
-        return None;
-    }
-    let inner = trimmed[open_brace + 1..trimmed.len() - 1].trim();
-    if inner.is_empty() { None } else { Some(inner) }
-}
-
-fn test_artifact_key(raw: &str, cwd: &Path) -> Option<String> {
-    let trimmed = raw.trim().trim_matches(['"', '\'']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let base = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
-    if stem.is_empty() {
-        return None;
-    }
-    if matches!(
-        stem,
-        "cmd" | "powershell" | "pwsh" | "rustc" | "cargo" | "echo" | "exit" | "true" | "false"
-    ) {
-        return None;
-    }
-    // Bind the output to the validated init directory, never the host's current directory.
-    let path = Path::new(trimmed);
-    if !cwd.is_absolute()
-        || (!path.is_absolute()
-            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))))
-    {
-        return None;
-    }
-    let full = normalized_components(&cwd.join(path))?;
-    let root = normalized_components(cwd)?;
-    if !full.starts_with(&root) || full.len() <= root.len() {
-        return None;
-    }
-    let key = full.join("/");
-    Some(key.strip_suffix(".exe").unwrap_or(&key).to_string())
-}
-
-fn extract_rustc_test_target(args: &[String], cwd: &Path) -> Option<String> {
-    let mut i = 0;
-    let mut output_arg: Option<&str> = None;
-    let mut rs_source: Option<&str> = None;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "-o" {
-            if let Some(next) = args.get(i + 1) {
-                output_arg = Some(next.as_str());
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = arg.strip_prefix("-o=") {
-            output_arg = Some(rest);
-        } else if arg.to_ascii_lowercase().ends_with(".rs") {
-            rs_source = Some(arg);
-        }
-        i += 1;
-    }
-    if let Some(out) = output_arg {
-        return test_artifact_key(out, cwd);
-    }
-    if let Some(src) = rs_source {
-        let base = src.rsplit(['\\', '/']).next().unwrap_or(src);
-        let stem = base
-            .strip_suffix(".rs")
-            .or_else(|| base.strip_suffix(".RS"))
-            .unwrap_or(base);
-        return test_artifact_key(stem, cwd);
-    }
-    None
-}
-
-fn classify_single_command(
-    segment: &str,
-    compiled_test_targets: &BTreeSet<String>,
-    cwd: &Path,
-) -> (CommandKind, Option<String>) {
-    let Ok(raw_tokens) = tokenize_ps_command(segment) else {
-        return (CommandKind::Ambiguous, None);
-    };
-    if raw_tokens.is_empty() {
-        return (CommandKind::Other, None);
-    }
-
-    let mut idx = 0;
-    if raw_tokens[idx] == "&" {
-        idx += 1;
-    }
-    if idx >= raw_tokens.len() {
-        return (CommandKind::Other, None);
-    }
-
-    let exe = &raw_tokens[idx];
-    let mut args: Vec<String> = Vec::new();
-    for tok in &raw_tokens[idx + 1..] {
-        if matches!(tok.as_str(), "2>&1" | "1>&2" | "*>&1") {
-            continue;
-        }
-        // Reject file output redirection that could hide test/build failures.
-        if tok.contains('>') {
-            return (CommandKind::Ambiguous, None);
-        }
-        args.push(tok.clone());
-    }
-
-    let base = exe
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(exe)
-        .to_ascii_lowercase();
-
-    if base == "cargo" || base == "cargo.exe" {
-        let mut i = 0;
-        if let Some(first) = args.get(i)
-            && first.starts_with('+')
-        {
-            i += 1;
-        }
-        while i < args.len() {
-            let a = args[i].as_str();
-            if matches!(
-                a,
-                "--frozen"
-                    | "--locked"
-                    | "--offline"
-                    | "-q"
-                    | "--quiet"
-                    | "-v"
-                    | "-vv"
-                    | "--verbose"
-            ) {
-                i += 1;
-            } else if matches!(a, "--color" | "--manifest-path" | "--config" | "-Z" | "-C") {
-                i += 2;
-            } else if a.starts_with("--color=")
-                || a.starts_with("--manifest-path=")
-                || a.starts_with("--config=")
-            {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        let Some(subcmd) = args.get(i).map(|s| s.to_ascii_lowercase()) else {
-            return (CommandKind::Other, None);
-        };
-        let rest = &args[i + 1..];
-        let has_info_flag = rest
-            .iter()
-            .any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V"));
-        if has_info_flag {
-            return (CommandKind::Other, None);
-        }
-        return match subcmd.as_str() {
-            "build" | "b" | "check" | "c" => (CommandKind::Build, None),
-            "test" | "t" => {
-                if rest.iter().any(|a| a == "--list") {
-                    (CommandKind::Other, None)
-                } else if rest.iter().any(|a| a == "--no-run") {
-                    (CommandKind::Build, None)
-                } else {
-                    (CommandKind::BuildAndTest, None)
-                }
-            }
-            _ => (CommandKind::Other, None),
-        };
-    }
-
-    if base == "rustc" || base == "rustc.exe" {
-        if args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "--version" | "-V" | "--help" | "-h" | "--print" | "--explain"
-            )
-        }) {
-            return (CommandKind::Other, None);
-        }
-        if args.iter().any(|a| a == "--test") {
-            let target = extract_rustc_test_target(&args, cwd);
-            return (CommandKind::Build, target);
-        }
-        if args.iter().any(|a| a.to_ascii_lowercase().ends_with(".rs")) {
-            return (CommandKind::Build, None);
-        }
-        return (CommandKind::Other, None);
-    }
-
-    // A bare executable name uses PATH and does not identify a worktree file.
-    if (exe.contains('\\') || exe.contains('/'))
-        && let Some(key) = test_artifact_key(exe, cwd)
-        && compiled_test_targets.contains(&key)
-    {
-        if args
-            .iter()
-            .any(|a| matches!(a.as_str(), "--help" | "-h" | "--list"))
-        {
-            return (CommandKind::Other, None);
-        }
-        return (CommandKind::Test, None);
-    }
-
-    (CommandKind::Other, None)
-}
-
-fn classify_command_line(
-    cmd: &str,
-    compiled_test_targets: &BTreeSet<String>,
-    cwd: &Path,
-) -> (CommandKind, Option<String>) {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return (CommandKind::Ambiguous, None);
-    }
-    let Ok(statements) = split_ps_statements(trimmed) else {
-        return (CommandKind::Ambiguous, None);
-    };
-    if statements.is_empty() {
-        return (CommandKind::Ambiguous, None);
-    }
-
-    let mut provisional_targets = compiled_test_targets.clone();
-    let mut saw_build = false;
-    let mut saw_test = false;
-    let mut saw_other = false;
-    let mut saw_ambiguous = false;
-    let mut non_setup_count = 0usize;
-    let mut produced_target: Option<String> = None;
-
-    for stmt in &statements {
-        if non_setup_count == 0 && is_benign_ps_setup(stmt) {
-            continue;
-        }
-        if is_ps_exit_guard(stmt) {
-            continue;
-        }
-        let target_stmt = unwrap_ps_success_guard(stmt).unwrap_or(stmt.as_str());
-        non_setup_count += 1;
-        let (kind, target) = classify_single_command(target_stmt, &provisional_targets, cwd);
-        if let Some(t) = target {
-            provisional_targets.insert(t.clone());
-            produced_target = Some(t);
-        }
-        match kind {
-            CommandKind::Build => saw_build = true,
-            CommandKind::Test => saw_test = true,
-            CommandKind::BuildAndTest => {
-                saw_build = true;
-                saw_test = true;
-            }
-            CommandKind::Other => saw_other = true,
-            CommandKind::Ambiguous => saw_ambiguous = true,
-        }
-    }
-
-    if saw_ambiguous {
-        return (CommandKind::Ambiguous, None);
-    }
-    if non_setup_count == 0 {
-        return (CommandKind::Other, None);
-    }
-    if non_setup_count > 1 && saw_other {
-        return (CommandKind::Ambiguous, None);
-    }
-    match (saw_build, saw_test, saw_other) {
-        (true, true, false) => (CommandKind::BuildAndTest, produced_target),
-        (true, false, false) => (CommandKind::Build, produced_target),
-        (false, true, false) => (CommandKind::Test, produced_target),
-        (false, false, true) => (CommandKind::Other, None),
-        _ => (CommandKind::Ambiguous, None),
-    }
-}
-
-fn split_command_output(output: &str) -> (&str, &str) {
-    for marker in [
-        "\r\nCommand output:\r\n",
-        "\nCommand output:\n",
-        "\nCommand output:\r\n",
-        "\r\nCommand output:\n",
-    ] {
-        if let Some(pos) = output.find(marker) {
-            return (&output[..pos], &output[pos + marker.len()..]);
-        }
-    }
-    if let Some(rest) = output.strip_prefix("Command output:") {
-        return ("", rest.trim_start_matches(['\r', '\n']));
-    }
-    (output, "")
-}
-
-fn parse_signed_int_prefix(s: &str) -> Option<i32> {
-    let trimmed = s.trim_start();
-    let mut end = 0;
-    for (idx, ch) in trimmed.char_indices() {
-        if (idx == 0 && (ch == '-' || ch == '+')) || ch.is_ascii_digit() {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    trimmed[..end].parse::<i32>().ok()
-}
-
-fn parse_exit_code_from_header(header: &str) -> Option<i32> {
-    let lower = header.to_ascii_lowercase();
-    for needle in [
-        "command exited with code ",
-        "exited with code ",
-        "exit code: ",
-        "exit code ",
-        "exit status: ",
-        "exit status ",
-    ] {
-        if let Some(pos) = lower.find(needle) {
-            let after = &header[pos + needle.len()..];
-            if let Some(code) = parse_signed_int_prefix(after) {
-                return Some(code);
-            }
-        }
-    }
-    None
-}
-
-fn parse_rust_test_results(body: &str) -> RustTestSummary {
-    let mut summary = RustTestSummary::default();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        let Some(pos) = trimmed.find("test result:") else {
-            continue;
-        };
-        let rest = trimmed[pos + "test result:".len()..].trim();
-        summary.saw_summary = true;
-        let is_ok = rest.starts_with("ok.") || rest.starts_with("ok ");
-        if !is_ok {
-            summary.any_failed = true;
-        }
-        let counts_part = rest.split_once('.').map_or(rest, |(_, after)| after);
-        for clause in counts_part.split(';') {
-            let mut parts = clause.split_whitespace();
-            let (Some(num_str), Some(label)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let Ok(n) = num_str.parse::<u64>() else {
-                continue;
-            };
-            if label == "passed" {
-                summary.total_passed = summary.total_passed.saturating_add(n);
-            } else if label == "failed" {
-                summary.total_failed = summary.total_failed.saturating_add(n);
-                if n > 0 {
-                    summary.any_failed = true;
-                }
-            }
-        }
-    }
-    summary
-}
-
-fn body_has_compile_error(body: &str) -> bool {
-    body.lines().any(|line| {
-        let lower = line.trim_start().to_ascii_lowercase();
-        lower.starts_with("error: could not compile") || lower.starts_with("error: aborting due to")
-    })
-}
-
-type CommandEvaluation = (
-    OutcomeStatus,
-    Option<i32>,
-    Option<u64>,
-    Option<u64>,
-    bool,
-    Option<&'static str>,
-);
-
-fn evaluate_command_output(
-    kind: CommandKind,
-    output: Option<&str>,
-    structured_exit_code: Option<i32>,
-    bypass_sandbox: bool,
-) -> CommandEvaluation {
-    let raw_output = output.unwrap_or("");
-    if raw_output.trim().is_empty() && structured_exit_code.is_none() {
-        return (
-            OutcomeStatus::Inconclusive,
-            None,
-            None,
-            None,
-            false,
-            Some("missing_command_output"),
-        );
-    }
-
-    let (header, body) = split_command_output(raw_output);
-    let header_lower = header.to_ascii_lowercase();
-
-    if header_lower.contains("command failed to run") {
-        let code = if header_lower.contains("powershell")
-            || header_lower.contains("executable file not found")
-            || header_lower.contains("not found in %path%")
-            || header_lower.contains("not found in $path")
-        {
-            "shell_or_executable_not_found"
-        } else {
-            "command_failed_to_run"
-        };
-        return (OutcomeStatus::Blocked, None, None, None, false, Some(code));
-    }
-
-    if header_lower.contains("executable file not found")
-        || header_lower.contains("not found in %path%")
-        || header_lower.contains("not found in $path")
-    {
-        return (
-            OutcomeStatus::Blocked,
-            None,
-            None,
-            None,
-            false,
-            Some("shell_or_executable_not_found"),
-        );
-    }
-
-    if [
-        "denied by policy",
-        "approval required",
-        "requires approval",
-        "rejected by user",
-        "blocked by sandbox",
-        "sandbox denied",
-        "command was rejected",
-        "command blocked",
-    ]
-    .iter()
-    .any(|p| header_lower.contains(p))
-    {
-        return (
-            OutcomeStatus::Blocked,
-            None,
-            None,
-            None,
-            false,
-            Some("sandbox_or_policy_blocked"),
-        );
-    }
-
-    let parsed_code = parse_exit_code_from_header(header);
-    if let (Some(a), Some(b)) = (parsed_code, structured_exit_code)
-        && a != b
-    {
-        return (
-            OutcomeStatus::Inconclusive,
-            None,
-            None,
-            None,
-            false,
-            Some("conflicting_exit_code"),
-        );
-    }
-    let exit_code = parsed_code.or(structured_exit_code);
-
-    let Some(code) = exit_code else {
-        if [
-            "status: running",
-            "still running",
-            "running in background",
-            "command is still running",
-        ]
-        .iter()
-        .any(|p| header_lower.contains(p))
-        {
-            return (
-                OutcomeStatus::Running,
-                None,
-                None,
-                None,
-                false,
-                Some("command_still_running"),
-            );
-        }
-        return (
-            OutcomeStatus::Inconclusive,
-            None,
-            None,
-            None,
-            false,
-            Some("missing_exit_code"),
-        );
-    };
-
-    let inspect_body = if body.is_empty() { raw_output } else { body };
-    let test_summary = parse_rust_test_results(inspect_body);
-    let tests_passed = test_summary
-        .saw_summary
-        .then_some(test_summary.total_passed);
-    let tests_failed = test_summary
-        .saw_summary
-        .then_some(test_summary.total_failed);
-
-    if code != 0 {
-        let body_lower = inspect_body.to_ascii_lowercase();
-        let blocked_in_body = [
-            "executable file not found",
-            "not found in %path%",
-            "is not recognized as the name of a cmdlet",
-            "is not recognized as an internal or external command",
-            "failed to run: access is denied",
-        ]
-        .iter()
-        .any(|p| body_lower.contains(p));
-        if blocked_in_body {
-            return (
-                OutcomeStatus::Blocked,
-                Some(code),
-                tests_passed,
-                tests_failed,
-                false,
-                Some("tool_not_found_or_denied"),
-            );
-        }
-        return (
-            OutcomeStatus::Failed,
-            Some(code),
-            tests_passed,
-            tests_failed,
-            false,
-            Some("nonzero_exit_code"),
-        );
-    }
-
-    let (status, detail_code) = match kind {
-        CommandKind::Build => {
-            if body_has_compile_error(inspect_body) {
-                (OutcomeStatus::Failed, Some("compile_error_in_output"))
-            } else {
-                (OutcomeStatus::Succeeded, None)
-            }
-        }
-        CommandKind::Test | CommandKind::BuildAndTest => {
-            if body_has_compile_error(inspect_body) {
-                (OutcomeStatus::Failed, Some("compile_error_in_output"))
-            } else if test_summary.any_failed {
-                (OutcomeStatus::Failed, Some("test_failure_in_output"))
-            } else if !test_summary.saw_summary {
-                (
-                    OutcomeStatus::Inconclusive,
-                    Some("no_test_results_observed"),
-                )
-            } else if test_summary.total_passed == 0 {
-                (OutcomeStatus::Inconclusive, Some("zero_tests_passed"))
-            } else {
-                (OutcomeStatus::Succeeded, None)
-            }
-        }
-        CommandKind::Ambiguous => (OutcomeStatus::Inconclusive, Some("ambiguous_command_form")),
-        CommandKind::Other => (OutcomeStatus::Succeeded, None),
-    };
-
-    if bypass_sandbox {
-        return (
-            status,
-            Some(code),
-            tests_passed,
-            tests_failed,
-            false,
-            detail_code.or(Some("sandbox_bypass_not_counted")),
-        );
-    }
-
-    let counted = matches!(
-        kind,
-        CommandKind::Build | CommandKind::Test | CommandKind::BuildAndTest
-    ) && status == OutcomeStatus::Succeeded;
-
-    (
-        status,
-        Some(code),
-        tests_passed,
-        tests_failed,
-        counted,
-        detail_code,
-    )
-}
-
-fn extract_str_field<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    keys: &[&str],
-) -> Option<&'a str> {
-    for &key in keys {
-        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
-            return Some(s);
-        }
-    }
-    None
-}
-
-fn extract_bool_field(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
-    for &key in keys {
-        match obj.get(key) {
-            Some(serde_json::Value::Bool(true)) => return true,
-            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("true") => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn extract_i32_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    keys: &[&str],
-) -> Option<i32> {
-    for &key in keys {
-        if let Some(v) = obj.get(key).and_then(serde_json::Value::as_i64)
-            && let Ok(code) = i32::try_from(v)
-        {
-            return Some(code);
-        }
-    }
-    None
-}
-
-/// Extracts bounded, untrusted native engineering verification observations from an
-/// already-validated AGY NDJSON stream without executing any commands.
-pub fn extract_engineering_verification(ndjson: &str) -> EngineeringVerificationSummary {
-    let mut step_cache: BTreeMap<u64, StepToolCache> = BTreeMap::new();
-    let mut seq: u64 = 0;
-    let mut last_file_edit_seq: Option<u64> = None;
-    let mut cwd = PathBuf::new();
-    let mut compiled_test_targets: BTreeSet<String> = BTreeSet::new();
-    let mut observed: Vec<ObservedCommand> = Vec::new();
-    let mut final_response: Option<String> = None;
-
-    for line in ndjson.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(event) = value.get("event").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-
-        if event == "init" {
-            if let Some(dir) = value
-                .pointer("/init/cwd")
-                .and_then(serde_json::Value::as_str)
-            {
-                cwd = PathBuf::from(dir);
-            }
-            continue;
-        }
-        if event == "result" {
-            if let Some(resp) = value
-                .get("result")
-                .and_then(|r| r.get("response"))
-                .and_then(serde_json::Value::as_str)
-            {
-                final_response = Some(resp.to_string());
-            }
-            continue;
-        }
-
-        if event != "step_update" {
-            continue;
-        }
-        let Some(update) = value
-            .get("step_update")
-            .and_then(serde_json::Value::as_object)
-        else {
-            continue;
-        };
-        let step_type = update
-            .get("step_type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if step_type != "tool" {
-            continue;
-        }
-        let Some(step_index) = update.get("step_index").and_then(serde_json::Value::as_u64) else {
-            continue;
-        };
-        let state = update
-            .get("state")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-
-        let tool_info = update
-            .get("tool_info")
-            .and_then(serde_json::Value::as_object);
-        let tool_name = update
-            .get("tool_name")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                tool_info
-                    .and_then(|ti| ti.get("name"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .unwrap_or("");
-        let call_id = extract_str_field(update, &["call_id", "tool_call_id", "id"]).or_else(|| {
-            tool_info.and_then(|ti| extract_str_field(ti, &["call_id", "tool_call_id", "id"]))
-        });
-
-        let params = tool_info
-            .and_then(|ti| ti.get("parameters"))
-            .and_then(serde_json::Value::as_object);
-
-        let entry = step_cache.entry(step_index).or_default();
-        if !tool_name.is_empty() {
-            entry.tool_name = tool_name.to_string();
-        }
-        if entry.call_id.is_none()
-            && let Some(cid) = call_id
-        {
-            entry.call_id = Some(cid.to_string());
-        }
-        if let Some(p) = params {
-            if let Some(cmd) =
-                extract_str_field(p, &["CommandLine", "command_line", "command", "cmd"])
-            {
-                entry.command_line = Some(cmd.to_string());
-            }
-            if let Some(cid) = extract_str_field(
-                p,
-                &["CommandId", "command_id", "TaskId", "task_id", "Id", "id"],
-            ) {
-                let trimmed = cid.trim();
-                if !trimmed.is_empty() {
-                    entry.command_id = Some(trimmed.to_string());
-                }
-            }
-            if extract_bool_field(p, &["BypassSandbox", "bypass_sandbox"]) {
-                entry.bypass_sandbox = true;
-            }
-        }
-        if let Some(ti) = tool_info
-            && extract_bool_field(ti, &["BypassSandbox", "bypass_sandbox"])
-        {
-            entry.bypass_sandbox = true;
-        }
-
-        if state != "DONE" {
-            continue;
-        }
-
-        seq += 1;
-        let cached = step_cache.remove(&step_index).unwrap_or_default();
-        let resolved_tool = cached.tool_name.as_str();
-
-        if is_file_mutating_tool(resolved_tool) {
-            last_file_edit_seq = Some(seq);
-            compiled_test_targets.clear();
-            continue;
-        }
-
-        let output = tool_info.and_then(|ti| {
-            extract_str_field(ti, &["output", "Output"]).or_else(|| {
-                ti.get("result")
-                    .and_then(serde_json::Value::as_object)
-                    .and_then(|r| extract_str_field(r, &["output", "Output"]))
-            })
-        });
-        let structured_exit = tool_info.and_then(|ti| {
-            extract_i32_field(ti, &["exit_code", "ExitCode"]).or_else(|| {
-                ti.get("result")
-                    .and_then(serde_json::Value::as_object)
-                    .and_then(|r| extract_i32_field(r, &["exit_code", "ExitCode"]))
-            })
-        });
-
-        if resolved_tool == "run_command" {
-            let cmd_line = cached.command_line.as_deref().unwrap_or("");
-            let (kind, target) = classify_command_line(cmd_line, &compiled_test_targets, &cwd);
-            let (status, exit_code, tests_passed, tests_failed, counted, detail_code) =
-                evaluate_command_output(kind, output, structured_exit, cached.bypass_sandbox);
-
-            if counted
-                && !cached.bypass_sandbox
-                && let Some(ref t) = target
-            {
-                compiled_test_targets.insert(t.clone());
-            }
-
-            let summary_text = if cmd_line.trim().is_empty() {
-                "<missing_command_line>".to_string()
-            } else {
-                sanitize_command_summary(cmd_line)
-            };
-
-            observed.push(ObservedCommand {
-                step_index,
-                started_seq: seq,
-                tool: "run_command",
-                kind,
-                command_summary: summary_text,
-                status,
-                exit_code,
-                tests_passed,
-                tests_failed,
-                bypass_sandbox_requested: cached.bypass_sandbox,
-                counted_as_verification: counted,
-                detail_code,
-                raw_output_for_id_match: (status == OutcomeStatus::Running)
-                    .then(|| output.unwrap_or("").to_string()),
-                call_id: cached.call_id,
-                pending_rustc_test_target: (status == OutcomeStatus::Running)
-                    .then_some(target)
-                    .flatten(),
-            });
-        } else if resolved_tool == "command_status" {
-            let target_id = cached.command_id.as_deref();
-            let matched_idx = target_id.and_then(|id| {
-                observed.iter().rposition(|obs| {
-                    obs.tool == "run_command"
-                        && obs.status == OutcomeStatus::Running
-                        && (obs.call_id.as_deref() == Some(id)
-                            || obs
-                                .raw_output_for_id_match
-                                .as_deref()
-                                .is_some_and(|raw| raw.contains(id)))
-                })
-            });
-
-            if let Some(idx) = matched_idx {
-                let kind = observed[idx].kind;
-                let bypass = observed[idx].bypass_sandbox_requested || cached.bypass_sandbox;
-                let (status, exit_code, tests_passed, tests_failed, counted, detail_code) =
-                    evaluate_command_output(kind, output, structured_exit, bypass);
-                if status != OutcomeStatus::Running {
-                    let obs = &mut observed[idx];
-                    obs.status = status;
-                    obs.exit_code = exit_code;
-                    obs.tests_passed = tests_passed;
-                    obs.tests_failed = tests_failed;
-                    obs.bypass_sandbox_requested = bypass;
-                    obs.counted_as_verification = counted;
-                    obs.detail_code = detail_code;
-                    obs.raw_output_for_id_match = None;
-                    if counted
-                        && !bypass
-                        && obs.started_seq > last_file_edit_seq.unwrap_or(0)
-                        && let Some(t) = obs.pending_rustc_test_target.take()
-                    {
-                        compiled_test_targets.insert(t);
-                    }
-                }
-            } else {
-                // Uncorrelated command_status: never count as verification, but preserve failures/blocks.
-                let (status, exit_code, tests_passed, tests_failed, _, detail_code) =
-                    evaluate_command_output(
-                        CommandKind::Ambiguous,
-                        output,
-                        structured_exit,
-                        cached.bypass_sandbox,
-                    );
-                let summary_text = match target_id {
-                    Some(id) => sanitize_command_summary(&format!("command_status {id}")),
-                    None => "command_status".to_string(),
-                };
-                observed.push(ObservedCommand {
-                    step_index,
-                    started_seq: seq,
-                    tool: "command_status",
-                    kind: CommandKind::Ambiguous,
-                    command_summary: summary_text,
-                    status,
-                    exit_code,
-                    tests_passed,
-                    tests_failed,
-                    bypass_sandbox_requested: cached.bypass_sandbox,
-                    counted_as_verification: false,
-                    detail_code: detail_code.or(Some("uncorrelated_command_status")),
-                    raw_output_for_id_match: None,
-                    call_id: cached.call_id,
-                    pending_rustc_test_target: None,
-                });
-            }
-        }
-    }
-
-    let mut counts = NativeCommandCounts {
-        total: observed.len(),
-        build: 0,
-        test: 0,
-        build_and_test: 0,
-        other: 0,
-        succeeded: 0,
-        failed: 0,
-        blocked: 0,
-        inconclusive: 0,
-        bypass_requested: 0,
-        omitted: 0,
-    };
-
-    let edit_cutoff = last_file_edit_seq.unwrap_or(0);
-    let mut post_edit_build_ok = false;
-    let mut post_edit_test_ok = false;
-    let mut post_edit_blocked_reason: Option<&'static str> = None;
-    let mut post_edit_failed_reason: Option<&'static str> = None;
-    let mut last_blocked_reason: Option<&'static str> = None;
-    let mut saw_any_post_edit_cmd = false;
-    let mut saw_any_verification_cmd_overall = false;
-    let mut saw_any_verification_cmd_post_edit = false;
-
-    for obs in &observed {
-        match obs.kind {
-            CommandKind::Build => {
-                counts.build += 1;
-                saw_any_verification_cmd_overall = true;
-            }
-            CommandKind::Test => {
-                counts.test += 1;
-                saw_any_verification_cmd_overall = true;
-            }
-            CommandKind::BuildAndTest => {
-                counts.build_and_test += 1;
-                saw_any_verification_cmd_overall = true;
-            }
-            CommandKind::Other => counts.other += 1,
-            CommandKind::Ambiguous => {
-                counts.other += 1;
-                saw_any_verification_cmd_overall = true;
-            }
-        }
-        match obs.status {
-            OutcomeStatus::Succeeded => counts.succeeded += 1,
-            OutcomeStatus::Failed => counts.failed += 1,
-            OutcomeStatus::Blocked => {
-                counts.blocked += 1;
-                last_blocked_reason = obs.detail_code.or(Some("command_blocked"));
-            }
-            OutcomeStatus::Inconclusive | OutcomeStatus::Running => counts.inconclusive += 1,
-        }
-        if obs.bypass_sandbox_requested {
-            counts.bypass_requested += 1;
-        }
-
-        if obs.started_seq <= edit_cutoff {
-            continue;
-        }
-        saw_any_post_edit_cmd = true;
-        if matches!(
-            obs.kind,
-            CommandKind::Build
-                | CommandKind::Test
-                | CommandKind::BuildAndTest
-                | CommandKind::Ambiguous
-        ) {
-            saw_any_verification_cmd_post_edit = true;
-        }
-
-        match obs.status {
-            OutcomeStatus::Blocked => {
-                post_edit_blocked_reason = obs.detail_code.or(Some("command_blocked"));
-                match obs.kind {
-                    CommandKind::Build | CommandKind::BuildAndTest | CommandKind::Ambiguous => {
-                        post_edit_build_ok = false;
-                        post_edit_test_ok = false;
-                    }
-                    CommandKind::Test => {
-                        post_edit_test_ok = false;
-                    }
-                    CommandKind::Other => {}
-                }
-            }
-            OutcomeStatus::Failed | OutcomeStatus::Inconclusive | OutcomeStatus::Running => {
-                post_edit_failed_reason = obs.detail_code.or(Some("verification_command_failed"));
-                match obs.kind {
-                    CommandKind::Build | CommandKind::BuildAndTest | CommandKind::Ambiguous => {
-                        post_edit_build_ok = false;
-                        post_edit_test_ok = false;
-                    }
-                    CommandKind::Test => {
-                        post_edit_test_ok = false;
-                    }
-                    CommandKind::Other => {}
-                }
-            }
-            OutcomeStatus::Succeeded => {
-                if obs.counted_as_verification {
-                    match obs.kind {
-                        CommandKind::Build => {
-                            post_edit_build_ok = true;
-                            post_edit_blocked_reason = None;
-                            post_edit_failed_reason = None;
-                        }
-                        CommandKind::Test => {
-                            post_edit_test_ok = true;
-                            post_edit_blocked_reason = None;
-                            post_edit_failed_reason = None;
-                        }
-                        CommandKind::BuildAndTest => {
-                            post_edit_build_ok = true;
-                            post_edit_test_ok = true;
-                            post_edit_blocked_reason = None;
-                            post_edit_failed_reason = None;
-                        }
-                        CommandKind::Other | CommandKind::Ambiguous => {}
-                    }
-                }
-            }
-        }
-    }
-
-    let (state, reason) = if post_edit_build_ok
-        && post_edit_test_ok
-        && post_edit_blocked_reason.is_none()
-        && post_edit_failed_reason.is_none()
-    {
-        (
-            EngineeringVerificationState::NativeVerificationSucceeded,
-            "native_build_and_tests_observed",
-        )
-    } else if let Some(blocked_reason) = post_edit_blocked_reason {
-        (EngineeringVerificationState::Blocked, blocked_reason)
-    } else if counts.blocked > 0 && !saw_any_post_edit_cmd {
-        (
-            EngineeringVerificationState::Blocked,
-            last_blocked_reason.unwrap_or("command_blocked"),
-        )
-    } else if let Some(failed_reason) = post_edit_failed_reason {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            failed_reason,
-        )
-    } else if post_edit_build_ok && !post_edit_test_ok {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            "tests_not_observed",
-        )
-    } else if !post_edit_build_ok && post_edit_test_ok {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            "build_not_observed",
-        )
-    } else if counts.bypass_requested > 0 {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            "sandbox_bypass_not_counted",
-        )
-    } else if saw_any_verification_cmd_overall && !saw_any_verification_cmd_post_edit {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            "verification_stale_after_edit",
-        )
-    } else if counts.failed > 0 || counts.inconclusive > 0 {
-        (
-            EngineeringVerificationState::FailedOrInconclusive,
-            "verification_command_failed",
-        )
-    } else {
-        (
-            EngineeringVerificationState::FileDeliveryOnly,
-            "no_verification_commands_observed",
-        )
-    };
-
-    let command_outcomes_truncated = observed.len() > MAX_RECORDED_COMMANDS;
-    let start_idx = observed.len().saturating_sub(MAX_RECORDED_COMMANDS);
-    counts.omitted = start_idx;
-    let command_outcomes: Vec<NativeCommandOutcome> = observed
-        .into_iter()
-        .skip(start_idx)
-        .map(|obs| NativeCommandOutcome {
-            step_index: obs.step_index,
-            tool: obs.tool.to_string(),
-            kind: obs.kind.as_str().to_string(),
-            command_summary: obs.command_summary,
-            status: obs.status.as_str().to_string(),
-            exit_code: obs.exit_code,
-            tests_passed: obs.tests_passed,
-            tests_failed: obs.tests_failed,
-            bypass_sandbox_requested: obs.bypass_sandbox_requested,
-            counted_as_verification: obs.counted_as_verification,
-            detail_code: obs.detail_code.map(str::to_string),
-        })
-        .collect();
-
-    let final_response_excerpt = final_response.as_deref().map(build_response_excerpt);
-
-    EngineeringVerificationSummary {
-        untrusted_native_observation: true,
-        independent_proof: false,
-        state,
-        reason: reason.to_string(),
-        observed_build_succeeded: post_edit_build_ok,
-        observed_tests_succeeded: post_edit_test_ok,
-        sandbox_bypass_requested: counts.bypass_requested > 0,
-        commands: counts,
-        command_outcomes,
-        command_outcomes_truncated,
-        final_response_excerpt,
-    }
-}
-
 fn map_execution_error(err: ExecutionError) -> &'static str {
     match err {
         ExecutionError::EmptyNdjson
@@ -2525,6 +1052,7 @@ fn map_execution_error(err: ExecutionError) -> &'static str {
         | ExecutionError::InvalidResultPayload { .. }
         | ExecutionError::NonSuccessResultStatus { .. }
         | ExecutionError::InvalidFinishedReason { .. } => "result_invalid",
+        ExecutionError::ConflictingControlRequest { .. } => "control_request_rejected",
         ExecutionError::EmptyChangedPaths => "no_changes",
         ExecutionError::ChangedPathOutOfScope => "out_of_scope_change",
         ExecutionError::FailedCheck { .. } => "content_check_failed",
@@ -2532,8 +1060,46 @@ fn map_execution_error(err: ExecutionError) -> &'static str {
     }
 }
 
+fn bound_offending_paths(paths: impl IntoIterator<Item = String>) -> (Vec<String>, bool) {
+    let unique: BTreeSet<String> = paths.into_iter().collect();
+    let truncated = unique.len() > MAX_FAILURE_OFFENDING_PATHS;
+    let bounded = unique
+        .into_iter()
+        .take(MAX_FAILURE_OFFENDING_PATHS)
+        .collect();
+    (bounded, truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_worker_failure(
+    code: &'static str,
+    stage: &'static str,
+    validated_session: Option<String>,
+    offending_paths: Vec<String>,
+    offending_paths_truncated: bool,
+    baseline_digest: &Digest,
+    observed_digest: Option<&Digest>,
+    incomplete: bool,
+    detail_code: Option<&'static str>,
+) -> WorkerFailure {
+    WorkerFailure {
+        code,
+        details: Some(Box::new(FailureDetails {
+            schema: FAILURE_DETAILS_SCHEMA.to_string(),
+            stage: stage.to_string(),
+            validated_session,
+            offending_paths,
+            offending_paths_truncated,
+            baseline_digest: Some(baseline_digest.as_str().to_string()),
+            observed_digest: observed_digest.map(|d| d.as_str().to_string()),
+            incomplete,
+            detail_code: detail_code.map(str::to_string),
+        })),
+    }
+}
+
 /// Runs the bound worktree handoff with injected capture and transport closures
-/// (used by both production `run_worktree` and offline tests).
+/// (snapshot-only offline test helper).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_worktree_bound<C, S>(
     base: &Path,
@@ -2551,181 +1117,721 @@ where
     C: FnOnce(&Path, &str, u64) -> Result<String, &'static str>,
     S: FnOnce(VerifiedQueueRequest) -> TransportObservation,
 {
-    let base_canon = canonicalize_local_dir(base)?;
-    let origin_thread = origin.context().origin_thread_id().as_str().to_string();
+    execute_worktree_bound_inner(
+        base,
+        origin,
+        run_id,
+        verified,
+        req,
+        canonical_task_prompt,
+        worker_prompt,
+        model,
+        None,
+        move |cwd, prompt, timeout| {
+            capture(cwd, prompt, timeout)
+                .map(|ndjson| (ndjson, 0u64))
+                .map_err(|code| (code, None))
+        },
+        send,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worktree_worker_pipeline<C>(
+    base_canon: &Path,
+    origin_thread: &str,
+    verified: &VerifiedWorktree,
+    req: &WorktreeRequest,
+    worker_prompt: &str,
+    model: &str,
+    git_runner: Option<&dyn GitCommandRunner>,
+    capture: C,
+) -> Result<Proposal, WorkerFailure>
+where
+    C: FnOnce(&Path, &str, u64) -> Result<(String, u64), (&'static str, Option<String>)>,
+{
     let allowed_set: BTreeSet<&str> = req.allowed.iter().map(String::as_str).collect();
-
-    let job = Job::Live {
-        prompt: canonical_task_prompt,
-        worker: Box::new(move |_persisted_task| {
-            // Confirm baseline did not drift before invoking the worker.
-            let (pre_gitdir, pre_git_digest) =
-                verify_worktree_git_file(&verified.canonical_cwd, &base_canon)
-                    .map_err(|_| "worktree_git_changed")?;
-            if pre_gitdir != verified.canonical_gitdir
-                || pre_git_digest != verified.baseline.git_file_digest
-            {
-                return Err("worktree_git_changed");
-            }
-            let (pre_files, pre_digest) = collect_snapshot_files(&verified.canonical_cwd)?;
-            if pre_files != verified.baseline.files || pre_digest != verified.baseline.digest {
-                return Err("worktree_unstable");
-            }
-
-            // Execute exactly one bounded capture from the approved canonical worktree cwd.
-            let captured_ndjson =
-                capture(&verified.canonical_cwd, worker_prompt, req.timeout_secs)?;
-            let turn = CapturedTurn::parse(model, &verified.canonical_cwd_str, &captured_ndjson)
-                .map_err(map_execution_error)?;
-
-            // Verify linked .git pointer was not modified during execution.
-            let (post_gitdir, post_git_digest) =
-                verify_worktree_git_file(&verified.canonical_cwd, &base_canon)
-                    .map_err(|_| "worktree_git_changed")?;
-            if post_gitdir != verified.canonical_gitdir
-                || post_git_digest != verified.baseline.git_file_digest
-            {
-                return Err("worktree_git_changed");
-            }
-
-            // Collect independent after snapshot and detect additions, edits, and deletes.
-            let (after_files, after_digest) = collect_snapshot_files(&verified.canonical_cwd)?;
-            let mut added: Vec<(String, String)> = Vec::new();
-            let mut modified: Vec<(String, String, String)> = Vec::new();
-            let mut deleted: Vec<(String, String)> = Vec::new();
-
-            for (path, before_hash) in &verified.baseline.files {
-                match after_files.get(path) {
-                    None => deleted.push((path.clone(), before_hash.clone())),
-                    Some(after_hash) if after_hash != before_hash => {
-                        modified.push((path.clone(), before_hash.clone(), after_hash.clone()));
-                    }
-                    Some(_) => {}
-                }
-            }
-            for (path, after_hash) in &after_files {
-                if !verified.baseline.files.contains_key(path) {
-                    added.push((path.clone(), after_hash.clone()));
-                }
-            }
-
-            if added.is_empty() && modified.is_empty() && deleted.is_empty() {
-                return Err("no_changes");
-            }
-
-            for (path, _) in &added {
-                if !allowed_set.contains(path.as_str()) {
-                    return Err("out_of_scope_change");
-                }
-            }
-            for (path, _, _) in &modified {
-                if !allowed_set.contains(path.as_str()) {
-                    return Err("out_of_scope_change");
-                }
-            }
-            for (path, _) in &deleted {
-                if !allowed_set.contains(path.as_str()) {
-                    return Err("out_of_scope_change");
-                }
-            }
-            if !deleted.is_empty() {
-                return Err("deletions_not_allowed");
-            }
-
-            // Build sorted list of changed files and run independent content checks.
-            let mut changes: Vec<ChangedFileSummary> =
-                Vec::with_capacity(added.len() + modified.len());
-            for (path, after_sha256) in added {
-                changes.push(ChangedFileSummary {
-                    path,
-                    kind: "added".to_string(),
-                    before_sha256: None,
-                    after_sha256,
-                });
-            }
-            for (path, before_sha256, after_sha256) in modified {
-                changes.push(ChangedFileSummary {
-                    path,
-                    kind: "modified".to_string(),
-                    before_sha256: Some(before_sha256),
-                    after_sha256,
-                });
-            }
-            changes.sort_by(|a, b| a.path.cmp(&b.path));
-
-            for change in &changes {
-                verify_changed_file_content(
-                    &verified.canonical_cwd,
-                    &change.path,
-                    &change.after_sha256,
-                )?;
-            }
-
-            // Recheck worktree snapshot stability after independent content checks.
-            let (recheck_gitdir, recheck_git_digest) =
-                verify_worktree_git_file(&verified.canonical_cwd, &base_canon)
-                    .map_err(|_| "worktree_git_changed")?;
-            if recheck_gitdir != verified.canonical_gitdir
-                || recheck_git_digest != verified.baseline.git_file_digest
-            {
-                return Err("worktree_git_changed");
-            }
-            let (recheck_files, recheck_digest) = collect_snapshot_files(&verified.canonical_cwd)?;
-            if recheck_files != after_files || recheck_digest != after_digest {
-                return Err("worktree_unstable");
-            }
-
-            let allowed_refs: Vec<&str> = req.allowed.iter().map(String::as_str).collect();
-            let changed_refs: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
-            let required_checks = [CHECK_UTF8_NONEMPTY_NO_NUL, CHECK_WORKTREE_STABLE];
-            let observed_checks = [(CHECK_UTF8_NONEMPTY_NO_NUL, 0), (CHECK_WORKTREE_STABLE, 0)];
-
-            turn.assess(
-                development::TASK,
-                &origin_thread,
-                &allowed_refs,
-                &changed_refs,
-                &required_checks,
-                &observed_checks,
+    // Confirm baseline did not drift before invoking the worker.
+    let (pre_gitdir, pre_git_digest) =
+        verify_worktree_git_file(&verified.canonical_cwd, base_canon).map_err(|_| {
+            make_worker_failure(
+                "worktree_git_changed",
+                "prelaunch_recheck",
+                None,
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                None,
+                true,
+                Some("git_pointer_changed"),
             )
-            .map_err(map_execution_error)?;
+        })?;
+    if pre_gitdir != verified.canonical_gitdir
+        || pre_git_digest != verified.baseline.git_file_digest
+    {
+        return Err(make_worker_failure(
+            "worktree_git_changed",
+            "prelaunch_recheck",
+            None,
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            None,
+            true,
+            Some("git_pointer_changed"),
+        ));
+    }
+    let pre_ignored =
+        if let (Some(runner), Some(expected_git)) = (git_runner, verified.git_identity.as_ref()) {
+            let pre_id = verify_git_linked_identity(runner, &verified.canonical_cwd, base_canon)
+                .map_err(|code| {
+                    make_worker_failure(
+                        code,
+                        "prelaunch_recheck",
+                        None,
+                        Vec::new(),
+                        false,
+                        &verified.baseline.digest,
+                        None,
+                        true,
+                        Some("git_identity_drift"),
+                    )
+                })?;
+            if pre_id != *expected_git {
+                return Err(make_worker_failure(
+                    "worktree_git_changed",
+                    "prelaunch_recheck",
+                    None,
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("git_head_or_admin_changed"),
+                ));
+            }
+            let pre_status = query_git_status(runner, &verified.canonical_cwd).map_err(|code| {
+                make_worker_failure(
+                    code,
+                    "prelaunch_recheck",
+                    None,
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("git_status_failed"),
+                )
+            })?;
+            if !pre_status.is_clean() {
+                let (paths, trunc) = bound_offending_paths(pre_status.all_visible_paths);
+                return Err(make_worker_failure(
+                    "worktree_dirty",
+                    "prelaunch_recheck",
+                    None,
+                    paths,
+                    trunc,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("baseline_not_clean"),
+                ));
+            }
+            if pre_status.has_ignore_rule_activity() {
+                Some(verified.baseline_ignored.clone())
+            } else {
+                Some(GitIgnoredEvidence::from_status(&pre_status))
+            }
+        } else {
+            None
+        };
+    let baseline_must_visit =
+        ancestor_dirs_lower(verified.baseline.files.keys().map(String::as_str));
+    let (pre_files, pre_digest) = collect_snapshot_files_with_ignored(
+        &verified.canonical_cwd,
+        pre_ignored.as_ref(),
+        pre_ignored.as_ref().map(|_| &baseline_must_visit),
+    )
+    .map_err(|code| {
+        make_worker_failure(
+            code,
+            "prelaunch_recheck",
+            None,
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            None,
+            true,
+            Some("snapshot_failed"),
+        )
+    })?;
+    if pre_files != verified.baseline.files || pre_digest != verified.baseline.digest {
+        return Err(make_worker_failure(
+            "worktree_unstable",
+            "prelaunch_recheck",
+            None,
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&pre_digest),
+            true,
+            Some("baseline_drifted"),
+        ));
+    }
 
-            let engineering_verification = extract_engineering_verification(&captured_ndjson);
+    // Execute exactly one bounded capture from the approved canonical worktree cwd.
+    let (captured_ndjson, stderr_bytes) =
+        capture(&verified.canonical_cwd, worker_prompt, req.timeout_secs).map_err(
+            |(code, validated_session)| {
+                make_worker_failure(
+                    code,
+                    "capture",
+                    validated_session,
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some(code),
+                )
+            },
+        )?;
 
-            let summary = WorktreeDeliverySummary {
-                schema: WORKTREE_SUMMARY_SCHEMA.to_string(),
+    let turn = CapturedTurn::parse(model, &verified.canonical_cwd_str, &captured_ndjson).map_err(
+        |err| {
+            let code = map_execution_error(err);
+            let validated_session = extract_validated_init_session(
+                &captured_ndjson,
+                model,
+                &verified.canonical_cwd_str,
+            )
+            .map(|s| s.as_str().to_string());
+            make_worker_failure(
+                code,
+                "stream_validation",
+                validated_session,
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                None,
+                true,
+                Some(code),
+            )
+        },
+    )?;
+    let session_str = turn.session().as_str().to_string();
+
+    // Verify linked .git pointer and admin guards were not modified during execution.
+    let (post_gitdir, post_git_digest) =
+        verify_worktree_git_file(&verified.canonical_cwd, base_canon).map_err(|_| {
+            make_worker_failure(
+                "worktree_git_changed",
+                "git_verification",
+                Some(session_str.clone()),
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                None,
+                true,
+                Some("git_pointer_changed"),
+            )
+        })?;
+    if post_gitdir != verified.canonical_gitdir
+        || post_git_digest != verified.baseline.git_file_digest
+    {
+        return Err(make_worker_failure(
+            "worktree_git_changed",
+            "git_verification",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            None,
+            true,
+            Some("git_pointer_changed"),
+        ));
+    }
+
+    let post_git_status =
+        if let (Some(runner), Some(expected_git)) = (git_runner, verified.git_identity.as_ref()) {
+            let post_id = verify_git_linked_identity(runner, &verified.canonical_cwd, base_canon)
+                .map_err(|code| {
+                make_worker_failure(
+                    code,
+                    "git_verification",
+                    Some(session_str.clone()),
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("git_identity_drift"),
+                )
+            })?;
+            if post_id != *expected_git {
+                return Err(make_worker_failure(
+                    "worktree_git_changed",
+                    "git_verification",
+                    Some(session_str.clone()),
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("git_head_or_admin_changed"),
+                ));
+            }
+            let st = query_git_status(runner, &verified.canonical_cwd).map_err(|code| {
+                make_worker_failure(
+                    code,
+                    "git_verification",
+                    Some(session_str.clone()),
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    None,
+                    true,
+                    Some("git_status_failed"),
+                )
+            })?;
+            Some(st)
+        } else {
+            None
+        };
+
+    // Collect independent after snapshot, skipping only paths positively proven ignored
+    // by trusted read-only Git under unchanged rules (conservative full walk otherwise).
+    let post_ignored = post_git_status.as_ref().map(|git_st| {
+        if git_st.has_ignore_rule_activity() {
+            verified.baseline_ignored.clone()
+        } else {
+            GitIgnoredEvidence::from_status(git_st)
+        }
+    });
+    let after_must_visit = post_git_status.as_ref().map(|git_st| {
+        ancestor_dirs_lower(
+            verified
+                .baseline
+                .files
+                .keys()
+                .chain(git_st.all_visible_paths.iter())
+                .map(String::as_str),
+        )
+    });
+    let (after_files, after_digest) = collect_snapshot_files_with_ignored(
+        &verified.canonical_cwd,
+        post_ignored.as_ref(),
+        after_must_visit.as_ref(),
+    )
+    .map_err(|code| {
+        make_worker_failure(
+            code,
+            "snapshot_after",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            None,
+            true,
+            Some(code),
+        )
+    })?;
+
+    if let Some(ref git_st) = post_git_status {
+        verify_git_snapshot_equivalence_with_baseline_ignored(
+            &verified.baseline.files,
+            &after_files,
+            git_st,
+            &allowed_set,
+            Some(&verified.baseline_ignored),
+        )
+        .map_err(|eq_err| {
+            make_worker_failure(
+                eq_err.code,
+                "git_verification",
+                Some(session_str.clone()),
+                eq_err.offending_paths,
+                eq_err.offending_paths_truncated,
+                &verified.baseline.digest,
+                Some(&after_digest),
+                eq_err.incomplete,
+                Some(eq_err.detail_code),
+            )
+        })?;
+    }
+
+    let mut added: Vec<(String, String)> = Vec::new();
+    let mut modified: Vec<(String, String, String)> = Vec::new();
+    let mut deleted: Vec<(String, String)> = Vec::new();
+
+    for (path, before_hash) in &verified.baseline.files {
+        match after_files.get(path) {
+            None => deleted.push((path.clone(), before_hash.clone())),
+            Some(after_hash) if after_hash != before_hash => {
+                modified.push((path.clone(), before_hash.clone(), after_hash.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, after_hash) in &after_files {
+        if !verified.baseline.files.contains_key(path) {
+            added.push((path.clone(), after_hash.clone()));
+        }
+    }
+
+    if added.is_empty() && modified.is_empty() && deleted.is_empty() {
+        return Err(make_worker_failure(
+            "no_changes",
+            "scope_check",
+            Some(session_str),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            false,
+            Some("no_file_changes_detected"),
+        ));
+    }
+
+    let mut oos_paths = Vec::new();
+    for (path, _) in &added {
+        if !allowed_set.contains(path.as_str()) {
+            oos_paths.push(path.clone());
+        }
+    }
+    for (path, _, _) in &modified {
+        if !allowed_set.contains(path.as_str()) {
+            oos_paths.push(path.clone());
+        }
+    }
+    for (path, _) in &deleted {
+        if !allowed_set.contains(path.as_str()) {
+            oos_paths.push(path.clone());
+        }
+    }
+    if !oos_paths.is_empty() {
+        let (bounded, trunc) = bound_offending_paths(oos_paths);
+        return Err(make_worker_failure(
+            "out_of_scope_change",
+            "scope_check",
+            Some(session_str),
+            bounded,
+            trunc,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            false,
+            Some("unapproved_path_changed"),
+        ));
+    }
+    if !deleted.is_empty() {
+        let (bounded, trunc) = bound_offending_paths(deleted.into_iter().map(|(p, _)| p));
+        return Err(make_worker_failure(
+            "deletions_not_allowed",
+            "scope_check",
+            Some(session_str),
+            bounded,
+            trunc,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            false,
+            Some("file_deleted"),
+        ));
+    }
+
+    // Build sorted list of changed files and run independent content checks.
+    let mut changes: Vec<ChangedFileSummary> = Vec::with_capacity(added.len() + modified.len());
+    for (path, after_sha256) in added {
+        changes.push(ChangedFileSummary {
+            path,
+            kind: "added".to_string(),
+            before_sha256: None,
+            after_sha256,
+        });
+    }
+    for (path, before_sha256, after_sha256) in modified {
+        changes.push(ChangedFileSummary {
+            path,
+            kind: "modified".to_string(),
+            before_sha256: Some(before_sha256),
+            after_sha256,
+        });
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+
+    for change in &changes {
+        verify_changed_file_content(&verified.canonical_cwd, &change.path, &change.after_sha256)
+            .map_err(|code| {
+                make_worker_failure(
+                    code,
+                    "content_check",
+                    Some(session_str.clone()),
+                    vec![change.path.clone()],
+                    false,
+                    &verified.baseline.digest,
+                    Some(&after_digest),
+                    code != "content_check_failed",
+                    Some(code),
+                )
+            })?;
+    }
+
+    // Recheck worktree snapshot and Git stability after independent content checks.
+    let (recheck_gitdir, recheck_git_digest) =
+        verify_worktree_git_file(&verified.canonical_cwd, base_canon).map_err(|_| {
+            make_worker_failure(
+                "worktree_git_changed",
+                "stability_recheck",
+                Some(session_str.clone()),
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                Some(&after_digest),
+                true,
+                Some("git_pointer_changed"),
+            )
+        })?;
+    if recheck_gitdir != verified.canonical_gitdir
+        || recheck_git_digest != verified.baseline.git_file_digest
+    {
+        return Err(make_worker_failure(
+            "worktree_git_changed",
+            "stability_recheck",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            true,
+            Some("git_pointer_changed"),
+        ));
+    }
+    if let (Some(runner), Some(expected_git), Some(prev_git_st)) = (
+        git_runner,
+        verified.git_identity.as_ref(),
+        post_git_status.as_ref(),
+    ) {
+        let recheck_id = verify_git_linked_identity(runner, &verified.canonical_cwd, base_canon)
+            .map_err(|code| {
+                make_worker_failure(
+                    code,
+                    "stability_recheck",
+                    Some(session_str.clone()),
+                    Vec::new(),
+                    false,
+                    &verified.baseline.digest,
+                    Some(&after_digest),
+                    true,
+                    Some("git_identity_drift"),
+                )
+            })?;
+        if recheck_id != *expected_git {
+            return Err(make_worker_failure(
+                "worktree_git_changed",
+                "stability_recheck",
+                Some(session_str.clone()),
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                Some(&after_digest),
+                true,
+                Some("git_head_or_admin_changed"),
+            ));
+        }
+        let recheck_git_st = query_git_status(runner, &verified.canonical_cwd).map_err(|code| {
+            make_worker_failure(
+                code,
+                "stability_recheck",
+                Some(session_str.clone()),
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                Some(&after_digest),
+                true,
+                Some("git_status_failed"),
+            )
+        })?;
+        if recheck_git_st != *prev_git_st {
+            return Err(make_worker_failure(
+                "worktree_unstable",
+                "stability_recheck",
+                Some(session_str.clone()),
+                Vec::new(),
+                false,
+                &verified.baseline.digest,
+                Some(&after_digest),
+                true,
+                Some("git_status_drifted"),
+            ));
+        }
+    }
+
+    let (recheck_files, recheck_digest) = collect_snapshot_files_with_ignored(
+        &verified.canonical_cwd,
+        post_ignored.as_ref(),
+        after_must_visit.as_ref(),
+    )
+    .map_err(|code| {
+        make_worker_failure(
+            code,
+            "stability_recheck",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            true,
+            Some(code),
+        )
+    })?;
+    if recheck_files != after_files || recheck_digest != after_digest {
+        return Err(make_worker_failure(
+            "worktree_unstable",
+            "stability_recheck",
+            Some(session_str),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&recheck_digest),
+            true,
+            Some("snapshot_drifted"),
+        ));
+    }
+
+    let allowed_refs: Vec<&str> = req.allowed.iter().map(String::as_str).collect();
+    let changed_refs: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    let mut required_checks = vec![CHECK_UTF8_NONEMPTY_NO_NUL, CHECK_WORKTREE_STABLE];
+    let mut observed_checks = vec![(CHECK_UTF8_NONEMPTY_NO_NUL, 0), (CHECK_WORKTREE_STABLE, 0)];
+    let mut summary_checks = vec![
+        CheckSummary {
+            name: CHECK_UTF8_NONEMPTY_NO_NUL.to_string(),
+            exit_code: 0,
+            passed: true,
+        },
+        CheckSummary {
+            name: CHECK_WORKTREE_STABLE.to_string(),
+            exit_code: 0,
+            passed: true,
+        },
+    ];
+    if post_git_status.is_some() {
+        required_checks.push(CHECK_GIT_LINKED_EQUIVALENT);
+        observed_checks.push((CHECK_GIT_LINKED_EQUIVALENT, 0));
+        summary_checks.push(CheckSummary {
+            name: CHECK_GIT_LINKED_EQUIVALENT.to_string(),
+            exit_code: 0,
+            passed: true,
+        });
+    }
+
+    turn.assess(
+        development::TASK,
+        origin_thread,
+        &allowed_refs,
+        &changed_refs,
+        &required_checks,
+        &observed_checks,
+    )
+    .map_err(|err| {
+        let code = map_execution_error(err);
+        make_worker_failure(
+            code,
+            "assessment",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            false,
+            Some(code),
+        )
+    })?;
+
+    let native_observation =
+        extract_native_observation(&captured_ndjson, turn.metadata(), stderr_bytes);
+
+    let summary = WorktreeDeliverySummary {
+                schema: WORKTREE_SUMMARY_SCHEMA_V2.to_string(),
                 worktree: verified.canonical_cwd_str.clone(),
-                session: turn.session().as_str().to_string(),
+                session: session_str.clone(),
                 model: model.to_string(),
                 baseline_digest: verified.baseline.digest.as_str().to_string(),
                 after_digest: after_digest.as_str().to_string(),
+                head_oid: verified.git_identity.as_ref().map(|g| g.head_oid.clone()),
                 allowed: req.allowed.clone(),
                 changes,
-                checks: vec![
-                    CheckSummary {
-                        name: CHECK_UTF8_NONEMPTY_NO_NUL.to_string(),
-                        exit_code: 0,
-                        passed: true,
-                    },
-                    CheckSummary {
-                        name: CHECK_WORKTREE_STABLE.to_string(),
-                        exit_code: 0,
-                        passed: true,
-                    },
-                ],
-                note: "Host-generated untrusted worktree summary; built-in checks verify file integrity only, and engineering_verification records untrusted native stream observations (not independent proof). Review worktree changes and run independent verification before accepting.".to_string(),
-                engineering_verification: Some(engineering_verification),
+                checks: summary_checks,
+                note: "Host-generated untrusted worktree summary (v2); built-in checks verify file integrity and linked-worktree equivalence only. native_observation records bounded, redacted native stream facts and makes no claim of final verification (independent_proof=false). Review the worktree diff and run independent verification before accepting.".to_string(),
+                native_observation,
             };
-            let summary_json = serde_json::to_string(&summary).map_err(|_| "summary_too_large")?;
-            if summary_json.len() > MAX_ANSWER {
-                return Err("summary_too_large");
-            }
+    let summary_json = serde_json::to_string(&summary).map_err(|_| {
+        make_worker_failure(
+            "summary_too_large",
+            "summary_encoding",
+            Some(session_str.clone()),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            true,
+            Some("summary_serialization_failed"),
+        )
+    })?;
+    if summary_json.len() > MAX_ANSWER {
+        return Err(make_worker_failure(
+            "summary_too_large",
+            "summary_encoding",
+            Some(session_str),
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            Some(&after_digest),
+            true,
+            Some("summary_exceeds_max_answer"),
+        ));
+    }
 
-            Ok(Proposal {
-                text: summary_json,
-                model: model.to_string(),
-                total_tokens: extract_total_tokens(&captured_ndjson),
-            })
+    Ok(Proposal {
+        text: summary_json,
+        model: model.to_string(),
+        total_tokens: extract_total_tokens(&captured_ndjson),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_worktree_bound_inner<C, S>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: RunId,
+    verified: &VerifiedWorktree,
+    req: &WorktreeRequest,
+    canonical_task_prompt: &str,
+    worker_prompt: &str,
+    model: &str,
+    git_runner: Option<&dyn GitCommandRunner>,
+    capture: C,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    C: FnOnce(&Path, &str, u64) -> Result<(String, u64), (&'static str, Option<String>)>,
+    S: FnOnce(VerifiedQueueRequest) -> TransportObservation,
+{
+    let base_canon = canonicalize_local_dir(base)?;
+    let _lock = WorktreeLockGuard::acquire(&base_canon, &verified.canonical_cwd)?;
+    let origin_thread = origin.context().origin_thread_id().as_str().to_string();
+
+    let job = Job::LiveDetailed {
+        prompt: canonical_task_prompt,
+        worker: Box::new(move |_persisted_task| {
+            run_worktree_worker_pipeline(
+                &base_canon,
+                &origin_thread,
+                verified,
+                req,
+                worker_prompt,
+                model,
+                git_runner,
+                capture,
+            )
         }),
     };
 
@@ -2733,8 +1839,8 @@ where
         .map_err(|_| "handoff_interrupted_check_pending")
 }
 
-/// Offline helper that validates the linked worktree, binds the canonical task prompt,
-/// and executes one bounded worktree handoff using injected capture and transport closures.
+/// Offline helper that validates the linked worktree via filesystem snapshot, binds the canonical
+/// task prompt, and executes one bounded worktree handoff using injected capture and transport.
 pub fn execute_worktree_with_deps<C, S>(
     base: &Path,
     origin: &OriginBinding,
@@ -2766,12 +1872,50 @@ where
     )
 }
 
+/// Offline helper that exercises the full production read-only Git identity, clean baseline,
+/// equivalence, and bounded failure-detail path using an injected `GitCommandRunner`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_worktree_with_git_deps<C, S>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: RunId,
+    req: &WorktreeRequest,
+    model: &str,
+    git_runner: &dyn GitCommandRunner,
+    capture: C,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    C: FnOnce(&Path, &str, u64) -> Result<(String, u64), (&'static str, Option<String>)>,
+    S: FnOnce(VerifiedQueueRequest) -> TransportObservation,
+{
+    let verified =
+        verify_clean_linked_worktree_with_git(base, Path::new(&req.worktree), git_runner)?;
+    verify_allowed_paths_in_worktree(&verified.canonical_cwd, &req.allowed)?;
+    let canonical_task_prompt = build_canonical_task_prompt(&verified, req)?;
+    let worker_prompt = build_worker_prompt(&verified.canonical_cwd_str, req)?;
+    execute_worktree_bound_inner(
+        base,
+        origin,
+        run_id,
+        &verified,
+        req,
+        &canonical_task_prompt,
+        &worker_prompt,
+        model,
+        Some(git_runner),
+        capture,
+        send,
+    )
+}
+
 /// Production Windows entrypoint for `pairtern handoff worktree`.
 ///
-/// Resolves `CODEX_THREAD_ID` from host environment only, verifies the disjoint linked
-/// Git worktree and baseline, verifies live profile pins/context/account/quota, reserves
-/// the run exclusively, runs `capture_agy` once, verifies changes and content checks, and
-/// delivers the host-generated JSON summary via existing `NativeTransport`.
+/// Resolves `CODEX_THREAD_ID` from host environment only, verifies live profile pins/context/
+/// version (never querying login/account/usage/quota/models), verifies a clean exclusive real
+/// linked Git worktree via trusted fixed read-only Git plus bounded filesystem snapshot, reserves
+/// the run exclusively, runs `capture_agy` once, verifies Git/snapshot equivalence and content
+/// checks, and delivers the host-generated v2 JSON summary via existing `NativeTransport`.
 pub fn run_worktree(
     base: &Path,
     req: &WorktreeRequest,
@@ -2785,651 +1929,80 @@ pub fn run_worktree(
         _ => "origin_invalid",
     })?;
 
-    let verified = verify_linked_worktree(base, Path::new(&req.worktree))?;
-    verify_allowed_paths_in_worktree(&verified.canonical_cwd, &req.allowed)?;
-    let canonical_task_prompt = build_canonical_task_prompt(&verified, req)?;
-    let worker_prompt = build_worker_prompt(&verified.canonical_cwd_str, req)?;
+    let wt_canon = canonicalize_local_dir(Path::new(&req.worktree))?;
+    let base_canon = canonicalize_local_dir(base)?;
+    if paths_overlap(&base_canon, &wt_canon) {
+        return Err("worktree_overlap");
+    }
     let run_id = crate::workflow::generate_run_id("dev").map_err(|_| "run_id")?;
 
-    live::run_with_live_profile(
-        Some(&verified.canonical_cwd),
-        &run_id,
-        |exe, agy_sha512, send| {
-            execute_worktree_bound(
-                base,
-                &origin,
-                run_id.clone(),
-                &verified,
-                req,
-                &canonical_task_prompt,
-                &worker_prompt,
-                live::MODEL,
-                |cwd, prompt, timeout| live::capture_agy(exe, agy_sha512, cwd, prompt, timeout),
-                send,
-            )
-        },
-    )
+    live::run_with_live_profile(Some(&wt_canon), &run_id, |profile_ctx, send| {
+        let process_cwd = env::current_dir().ok();
+        let git_runner =
+            RealReadOnlyGitRunner::resolve(profile_ctx.git_pin, &wt_canon, process_cwd.as_deref())?;
+        let verified = verify_clean_linked_worktree_with_git(&base_canon, &wt_canon, &git_runner)?;
+        verify_allowed_paths_in_worktree(&verified.canonical_cwd, &req.allowed)?;
+        let canonical_task_prompt = build_canonical_task_prompt(&verified, req)?;
+        let worker_prompt = build_worker_prompt(&verified.canonical_cwd_str, req)?;
+
+        execute_worktree_bound_inner(
+            &base_canon,
+            &origin,
+            run_id.clone(),
+            &verified,
+            req,
+            &canonical_task_prompt,
+            &worker_prompt,
+            live::MODEL,
+            Some(&git_runner),
+            |cwd, prompt, timeout| {
+                live::capture_agy_with_meta(
+                    profile_ctx.agy_exe,
+                    profile_ctx.agy_sha512,
+                    cwd,
+                    prompt,
+                    timeout,
+                )
+                .map(|out| (out.ndjson, out.stderr_bytes))
+                .map_err(|err| (err.code, err.validated_session))
+            },
+            send,
+        )
+    })
 }
 
 #[cfg(test)]
-mod m37c_tests {
+mod tests {
     use super::*;
-    use crate::{
-        DeliveryOutcome, RunState, UntrustedDeliveryEvidence, claim_handoff,
-        generate_unique_run_id, inspect_handoff_notification, load_review_evidence,
-    };
+    use crate::execution::StreamMetadataCounts;
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const ORIGIN_UUID: &str = "11111111-2222-4333-8444-555555555555";
     const AGY_SESSION_UUID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const TEST_MODEL: &str = "gemini-4-neon-high";
+    static LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct LocalWorktreeFixture {
-        root: PathBuf,
-        store_base: PathBuf,
-        worktree: PathBuf,
-    }
-
-    impl LocalWorktreeFixture {
-        fn new(label: &str) -> Self {
-            let pid = std::process::id();
-            let base = env::temp_dir();
-            let mut root = None;
-            for _ in 0..256 {
-                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let candidate = base.join(format!("pairtern-m37c-{label}-{pid}-{seq}"));
-                if fs::create_dir(&candidate).is_ok() {
-                    root = Some(candidate);
-                    break;
-                }
-            }
-            let root = root.expect("unique temp root");
-            let store_base = root.join("store-base");
-            let gitdir = root.join("main-git").join("worktrees").join("wt1");
-            let worktree = root.join("linked-wt");
-            fs::create_dir_all(&store_base).unwrap();
-            fs::create_dir_all(&gitdir).unwrap();
-            fs::create_dir_all(worktree.join("src")).unwrap();
-            let gitdir_str = gitdir.to_str().unwrap().replace('\\', "/");
-            fs::write(worktree.join(".git"), format!("gitdir: {gitdir_str}\n")).unwrap();
-            let back_ptr = worktree.join(".git");
-            fs::write(
-                gitdir.join("gitdir"),
-                format!("{}\n", back_ptr.to_str().unwrap().replace('\\', "/")),
-            )
-            .unwrap();
-            fs::write(
-                worktree.join("src").join("lib.rs"),
-                "pub fn v() -> u32 { 1 }\n",
-            )
-            .unwrap();
-            Self {
-                root,
-                store_base,
-                worktree,
-            }
-        }
-    }
-
-    impl Drop for LocalWorktreeFixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn init_event(cwd: &str, permission_mode: &str) -> String {
-        json!({
-            "event": "init",
-            "conversation_id": AGY_SESSION_UUID,
-            "init": {
-                "model": TEST_MODEL,
-                "permission_mode": permission_mode,
-                "cwd": cwd
-            }
-        })
-        .to_string()
-    }
-
-    fn write_file_steps(step_index: u64) -> [String; 2] {
-        let active = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "ACTIVE",
-                "tool_name": "write_file",
-                "call_id": format!("call-{step_index}")
-            }
-        })
-        .to_string();
-        let done = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "DONE",
-                "tool_name": "write_file",
-                "call_id": format!("call-{step_index}")
-            }
-        })
-        .to_string();
-        [active, done]
-    }
-
-    fn run_command_steps(
-        step_index: u64,
-        command_line: &str,
-        bypass_sandbox: Option<bool>,
-        output: Option<&str>,
-    ) -> [String; 2] {
-        let mut params = serde_json::Map::new();
-        params.insert("CommandLine".to_string(), json!(command_line));
-        if let Some(bypass) = bypass_sandbox {
-            params.insert("BypassSandbox".to_string(), json!(bypass));
-        }
-        let active = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "ACTIVE",
-                "tool_name": "run_command",
-                "call_id": format!("call-{step_index}"),
-                "tool_info": {
-                    "name": "run_command",
-                    "parameters": params
-                }
-            }
-        })
-        .to_string();
-        let mut done_info = serde_json::Map::new();
-        done_info.insert("name".to_string(), json!("run_command"));
-        done_info.insert("parameters".to_string(), serde_json::Value::Object(params));
-        if let Some(out) = output {
-            done_info.insert("output".to_string(), json!(out));
-        }
-        let done = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "DONE",
-                "tool_name": "run_command",
-                "call_id": format!("call-{step_index}"),
-                "tool_info": done_info
-            }
-        })
-        .to_string();
-        [active, done]
-    }
-
-    fn command_status_steps(step_index: u64, command_id: &str, output: &str) -> [String; 2] {
-        let params = json!({ "CommandId": command_id });
-        let active = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "ACTIVE",
-                "tool_name": "command_status",
-                "call_id": format!("call-{step_index}"),
-                "tool_info": {
-                    "name": "command_status",
-                    "parameters": params
-                }
-            }
-        })
-        .to_string();
-        let done = json!({
-            "event": "step_update",
-            "conversation_id": AGY_SESSION_UUID,
-            "step_update": {
-                "conversation_id": AGY_SESSION_UUID,
-                "step_index": step_index,
-                "step_type": "tool",
-                "state": "DONE",
-                "tool_name": "command_status",
-                "call_id": format!("call-{step_index}"),
-                "tool_info": {
-                    "name": "command_status",
-                    "parameters": params,
-                    "output": output
-                }
-            }
-        })
-        .to_string();
-        [active, done]
-    }
-
-    fn result_event(response: &str) -> String {
-        json!({
-            "event": "result",
-            "conversation_id": AGY_SESSION_UUID,
-            "result": {
-                "conversation_id": AGY_SESSION_UUID,
-                "status": "SUCCESS",
-                "response": response,
-                "finished_reason": "stop",
-                "usage": { "total_tokens": 99 }
-            }
-        })
-        .to_string()
-    }
-
-    fn run_end_to_end(
-        label: &str,
-        build_stream: impl FnOnce(&str) -> String,
-    ) -> (HandoffStartReport, WorktreeDeliverySummary, String) {
-        let fx = LocalWorktreeFixture::new(label);
-        let req_json = json!({
-            "worktree": fx.worktree.to_str().unwrap(),
-            "prompt": "Update src/lib.rs and verify",
-            "allowed": ["src/lib.rs"],
-            "timeout_secs": 120
-        })
-        .to_string();
-        let req = parse_worktree_request(req_json.as_bytes()).unwrap();
-        let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
-        let run_id = generate_unique_run_id().unwrap();
-        let mut notified_msg = String::new();
-
-        let report = execute_worktree_with_deps(
-            &fx.store_base,
-            &origin,
-            run_id.clone(),
-            &req,
-            TEST_MODEL,
-            |cwd, _, _| {
-                fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 42 }\n").unwrap();
-                Ok(build_stream(cwd.to_str().unwrap()))
-            },
-            |qreq| {
-                let args = qreq.arguments();
-                notified_msg = args[4].clone();
-                TransportObservation::CleanExit
-            },
-        )
-        .unwrap_or_else(|e| {
-            let st = crate::query_status(&fx.store_base, &run_id);
-            let sim = crate::trusted::start_with_transport(
-                &fx.store_base,
-                &origin,
-                crate::HandoffStartOptions::new(crate::SimulationScenario::Correct),
-                |_| TransportObservation::CleanExit,
-            );
-            panic!("execute_worktree_with_deps failed: {e}; status={st:?}; sim={sim:?}");
-        });
-
-        assert_eq!(report.delivery_outcome, DeliveryOutcome::Success);
-        assert_eq!(report.status.state, RunState::AwaitingReview);
-        let inspection =
-            inspect_handoff_notification(&fx.store_base, origin.context(), &run_id).unwrap();
-        assert_eq!(inspection.status.state, RunState::AwaitingReview);
-        let grant = claim_handoff(&fx.store_base, origin.context(), &run_id).unwrap();
-        let ev =
-            load_review_evidence(&fx.store_base, origin.context(), &grant.claim_receipt).unwrap();
-        let UntrustedDeliveryEvidence::Development(dev) = ev.untrusted_evidence else {
-            panic!("expected development delivery");
+    #[test]
+    fn worker_prompt_embeds_no_account_management_and_no_new_spending_constraints() {
+        let req = WorktreeRequest {
+            worktree: r"D:\wt\linked".to_string(),
+            prompt: "Update src/lib.rs".to_string(),
+            allowed: vec!["src/lib.rs".to_string()],
+            timeout_secs: 120,
         };
-        let proposal = dev.proposal.expect("proposal summary");
-        let summary: WorktreeDeliverySummary = serde_json::from_str(&proposal.text).unwrap();
-        (report, summary, notified_msg)
+        let prompt = build_worker_prompt(r"D:\wt\linked", &req).unwrap();
+        let lower = prompt.to_ascii_lowercase();
+        assert!(lower.contains("never query or modify accounts"));
+        assert!(lower.contains("new spending"));
+        assert!(lower.contains("paid fallback"));
+        assert!(lower.contains("stop without retrying"));
+        assert!(prompt.contains("- src/lib.rs"));
     }
 
     #[test]
-    fn m37c_missing_shell_blocked_regression_task033() {
-        let missing_ps = "Command failed to run: exec: \"powershell\": executable file not found in %PATH%.\n\nNo output from the command.";
-        let (_, summary, notified_msg) = run_end_to_end("task033", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                r#"& "C:\Users\Dev\.rustup\toolchains\1.101\bin\rustc.exe" --test src\lib.rs -o target\t.exe"#,
-                Some(false),
-                Some(missing_ps),
-            ));
-            lines.extend(run_command_steps(
-                3,
-                r#"& "C:\Users\Dev\.rustup\toolchains\1.101\bin\rustc.exe" --test src\lib.rs -o target\t.exe"#,
-                Some(true),
-                Some(missing_ps),
-            ));
-            lines.push(result_event(
-                "Wrote src/lib.rs. 0/5 tests ran because powershell was not found in PATH.",
-            ));
-            lines.join("\n")
-        });
-
-        // File evidence stays available for independent review.
-        assert_eq!(summary.changes.len(), 1);
-        assert_eq!(summary.changes[0].path, "src/lib.rs");
-        assert_eq!(summary.checks.len(), 2);
-
-        // Notification must never include excerpt or command output.
-        assert!(!notified_msg.contains("powershell"));
-        assert!(!notified_msg.contains("0/5 tests"));
-
-        let ev = summary
-            .engineering_verification
-            .expect("engineering verification summary");
-        assert!(ev.untrusted_native_observation);
-        assert!(!ev.independent_proof);
-        assert_eq!(ev.state, EngineeringVerificationState::Blocked);
-        assert_eq!(ev.reason, "shell_or_executable_not_found");
-        assert!(!ev.observed_build_succeeded);
-        assert!(!ev.observed_tests_succeeded);
-        assert!(ev.sandbox_bypass_requested);
-        assert_eq!(ev.commands.total, 2);
-        assert_eq!(ev.commands.blocked, 2);
-        assert_eq!(ev.commands.bypass_requested, 1);
-        assert!(!ev.command_outcomes[0].bypass_sandbox_requested);
-        assert!(ev.command_outcomes[1].bypass_sandbox_requested);
-        assert!(!ev.command_outcomes[1].counted_as_verification);
-        let excerpt = ev.final_response_excerpt.expect("response excerpt");
-        assert!(excerpt.untrusted);
-        assert!(excerpt.text.contains("0/5 tests ran"));
-    }
-
-    #[test]
-    fn m37c_contradictory_success_response_still_blocked() {
-        let missing_ps = "Command failed to run: exec: \"powershell\": executable file not found in %PATH%.\n\nNo output from the command.";
-        let (_, summary, _) = run_end_to_end("contradictory", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "cargo test --frozen",
-                Some(false),
-                Some(missing_ps),
-            ));
-            lines.push(result_event(
-                "Everything compiled cleanly and all 5/5 tests passed with zero errors!",
-            ));
-            lines.join("\n")
-        });
-
-        let ev = summary.engineering_verification.unwrap();
-        assert_eq!(ev.state, EngineeringVerificationState::Blocked);
-        assert!(!ev.observed_build_succeeded);
-        assert!(!ev.observed_tests_succeeded);
-    }
-
-    #[test]
-    fn m37c_bypass_sandbox_flagged_and_never_counted_as_verification() {
-        let passing_output = "Duration: 4s\nCommand exited with code 0.\n\nCommand output:\nrunning 5 tests\ntest a ... ok\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let (_, summary, _) = run_end_to_end("bypass", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "cargo test --frozen",
-                Some(true),
-                Some(passing_output),
-            ));
-            lines.push(result_event("Ran cargo test with bypass; 5 passed."));
-            lines.join("\n")
-        });
-
-        let ev = summary.engineering_verification.unwrap();
-        assert!(ev.sandbox_bypass_requested);
-        assert_eq!(ev.commands.bypass_requested, 1);
-        assert!(!ev.observed_build_succeeded);
-        assert!(!ev.observed_tests_succeeded);
-        assert_eq!(ev.state, EngineeringVerificationState::FailedOrInconclusive);
-        assert_eq!(ev.reason, "sandbox_bypass_not_counted");
-        assert!(ev.command_outcomes[0].bypass_sandbox_requested);
-        assert!(!ev.command_outcomes[0].counted_as_verification);
-    }
-
-    #[test]
-    fn m37c_no_verification_commands_is_file_delivery_only() {
-        // Case A: write_file only, even if AI text claims tests passed.
-        let (_, summary_a, _) = run_end_to_end("no-verif-a", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.push(result_event("Updated file and all unit tests passed."));
-            lines.join("\n")
-        });
-        let ev_a = summary_a.engineering_verification.unwrap();
-        assert_eq!(ev_a.state, EngineeringVerificationState::FileDeliveryOnly);
-        assert!(!ev_a.observed_build_succeeded);
-        assert!(!ev_a.observed_tests_succeeded);
-        assert_eq!(ev_a.commands.total, 0);
-
-        // Case B: arbitrary exit-0 command (not build/test) does not count as verification.
-        let (_, summary_b, _) = run_end_to_end("no-verif-b", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "echo all tests passed",
-                Some(false),
-                Some("Duration: 0s\nCommand exited with code 0.\n\nCommand output:\nall tests passed\n"),
-            ));
-            lines.push(result_event("Done, command exited 0."));
-            lines.join("\n")
-        });
-        let ev_b = summary_b.engineering_verification.unwrap();
-        assert_eq!(ev_b.state, EngineeringVerificationState::FileDeliveryOnly);
-        assert_eq!(ev_b.commands.total, 1);
-        assert_eq!(ev_b.commands.other, 1);
-        assert!(!ev_b.command_outcomes[0].counted_as_verification);
-    }
-
-    #[test]
-    fn m37c_nonzero_exit_classified_failed_or_inconclusive() {
-        let build_ok =
-            "Duration: 2s\nCommand exited with code 0.\n\nCommand output:\nFinished dev profile\n";
-        let test_fail = "Duration: 3s\nCommand exited with code 101.\n\nCommand output:\nrunning 5 tests\ntest result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let (_, summary, _) = run_end_to_end("nonzero", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "cargo build --frozen",
-                Some(false),
-                Some(build_ok),
-            ));
-            lines.extend(run_command_steps(
-                3,
-                "cargo test --frozen",
-                Some(false),
-                Some(test_fail),
-            ));
-            lines.push(result_event("Build passed, 2 tests failed."));
-            lines.join("\n")
-        });
-
-        let ev = summary.engineering_verification.unwrap();
-        assert_eq!(ev.state, EngineeringVerificationState::FailedOrInconclusive);
-        assert_eq!(ev.reason, "nonzero_exit_code");
-        assert!(!ev.observed_tests_succeeded);
-        assert_eq!(ev.commands.succeeded, 1);
-        assert_eq!(ev.commands.failed, 1);
-        assert_eq!(ev.command_outcomes[1].exit_code, Some(101));
-        assert_eq!(ev.command_outcomes[1].tests_passed, Some(3));
-        assert_eq!(ev.command_outcomes[1].tests_failed, Some(2));
-    }
-
-    #[test]
-    fn m37c_bind_test_binary_to_output_directory() {
-        let cwd = Path::new(r"D:\Lab Project");
-        let (_, target) = classify_command_line(
-            "rustc --test src/lib.rs -o target/pages.exe",
-            &BTreeSet::new(),
-            cwd,
-        );
-        let targets = BTreeSet::from([target.unwrap()]);
-        for (cmd, expected) in [
-            (r".\target\pages.exe", true),
-            (r#"& "d:\Lab Project\TARGET\pages.exe""#, true),
-            (r".\stale\pages.exe", false),
-            (r#"& "D:\Other\Target\pages.exe""#, false),
-            (r".\target\..\stale\pages.exe", false),
-            ("pages.exe", false),
-        ] {
-            let (kind, _) = classify_command_line(cmd, &targets, cwd);
-            assert_eq!(matches!(kind, CommandKind::Test), expected, "{cmd}");
-        }
-    }
-
-    #[test]
-    fn m37c_successful_build_and_tests_quoted_rustc_cargo_fix_retest_and_command_status() {
-        let rustc_ok = "Duration: 2s\nCommand exited with code 0.\n\nNo output from the command.";
-        let exe_ok = "Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nrunning 5 tests\ntest t1 ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-
-        // Subcase A: absolute quoted rustc --test and resulting exe.
-        let (_, summary_a, _) = run_end_to_end("rustc-quoted", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                r#"& "C:\Users\Dev User\.rustup\toolchains\1.101\bin\rustc.exe" --edition 2024 --test src\lib.rs -o target\unit_tests.exe"#,
-                Some(false),
-                Some(rustc_ok),
-            ));
-            lines.extend(run_command_steps(
-                3,
-                r#"& ".\target\unit_tests.exe""#,
-                Some(false),
-                Some(exe_ok),
-            ));
-            lines.push(result_event(
-                "Compiled with rustc --test and 5/5 tests passed.",
-            ));
-            lines.join("\n")
-        });
-        let ev_a = summary_a.engineering_verification.unwrap();
-        assert_eq!(
-            ev_a.state,
-            EngineeringVerificationState::NativeVerificationSucceeded
-        );
-        assert!(ev_a.untrusted_native_observation);
-        assert!(!ev_a.independent_proof);
-        assert!(ev_a.observed_build_succeeded);
-        assert!(ev_a.observed_tests_succeeded);
-        assert!(!ev_a.sandbox_bypass_requested);
-        assert_eq!(ev_a.commands.build, 1);
-        assert_eq!(ev_a.commands.test, 1);
-        assert_eq!(ev_a.command_outcomes[1].tests_passed, Some(5));
-
-        // Subcase B: normal fix/retest cycle with cargo test.
-        let fail_out = "Duration: 1s\nCommand exited with code 101.\n\nCommand output:\ntest result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let pass_out = "Duration: 2s\nCommand exited with code 0.\n\nCommand output:\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let (_, summary_b, _) = run_end_to_end("fix-retest", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "cargo test --frozen",
-                Some(false),
-                Some(fail_out),
-            ));
-            lines.extend(write_file_steps(3));
-            lines.extend(run_command_steps(
-                4,
-                "cargo build --frozen",
-                Some(false),
-                Some("Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nFinished\n"),
-            ));
-            lines.extend(run_command_steps(
-                5,
-                "cargo test --frozen",
-                Some(false),
-                Some(pass_out),
-            ));
-            lines.push(result_event(
-                "Fixed failing test and re-ran cargo build + cargo test.",
-            ));
-            lines.join("\n")
-        });
-        let ev_b = summary_b.engineering_verification.unwrap();
-        assert_eq!(
-            ev_b.state,
-            EngineeringVerificationState::NativeVerificationSucceeded
-        );
-        assert_eq!(ev_b.commands.failed, 1);
-        assert_eq!(ev_b.commands.succeeded, 2);
-
-        // Subcase C: backgrounded run_command completed by command_status.
-        let (_, summary_c, _) = run_end_to_end("cmd-status", |cwd| {
-            let mut lines = vec![init_event(cwd, "request-review")];
-            lines.extend(write_file_steps(1));
-            lines.extend(run_command_steps(
-                2,
-                "cargo test --frozen",
-                Some(false),
-                Some("Command running in background.\nCommand ID: bg-cmd-42\n"),
-            ));
-            lines.extend(command_status_steps(
-                3,
-                "bg-cmd-42",
-                "Status: DONE\nCommand exited with code 0.\n\nCommand output:\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
-            ));
-            lines.push(result_event(
-                "Background cargo test finished with 3 passed.",
-            ));
-            lines.join("\n")
-        });
-        let ev_c = summary_c.engineering_verification.unwrap();
-        assert_eq!(
-            ev_c.state,
-            EngineeringVerificationState::NativeVerificationSucceeded
-        );
-        assert_eq!(ev_c.commands.total, 1);
-        assert_eq!(ev_c.command_outcomes[0].tests_passed, Some(3));
-    }
-
-    #[test]
-    fn m37c_truncation_redaction_and_max_answer_bounds() {
-        let mut lines = vec![init_event(r"D:\wt", "request-review")];
-        lines.extend(write_file_steps(1));
-        for i in 0..20u64 {
-            let cmd = format!(
-                "cargo build --frozen # OPENAI_API_KEY=sk-1234567890abcdef {}",
-                "x".repeat(220)
-            );
-            lines.extend(run_command_steps(
-                i + 2,
-                &cmd,
-                Some(false),
-                Some("Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nRAW_STDOUT_SECRET_LINE\nFinished\n"),
-            ));
-        }
-        let long_resp = format!(
-            "Summary with SECRET_MARKER and Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig and API_KEY=sk-999999999\n```rust\npub fn leaked_source_code() {{}}\n```\n{}",
-            "detailed note ".repeat(80)
-        );
-        lines.push(result_event(&long_resp));
-        let stream = lines.join("\n");
-
-        let ev = extract_engineering_verification(&stream);
-        assert_eq!(ev.commands.total, 20);
-        assert_eq!(ev.commands.omitted, 4);
-        assert!(ev.command_outcomes_truncated);
-        assert_eq!(ev.command_outcomes.len(), MAX_RECORDED_COMMANDS);
-        for outcome in &ev.command_outcomes {
-            assert!(outcome.command_summary.len() <= MAX_COMMAND_SUMMARY_BYTES);
-            assert!(outcome.command_summary.contains("[REDACTED]"));
-            assert!(!outcome.command_summary.contains("sk-1234567890abcdef"));
-        }
-
-        // Old v1 summary JSON without engineering_verification remains schema-compatible.
-        let legacy_json = json!({
-            "schema": WORKTREE_SUMMARY_SCHEMA,
+    fn historical_v1_and_new_v2_worktree_summaries_both_parse_strictly() {
+        let v1_json = json!({
+            "schema": WORKTREE_SUMMARY_SCHEMA_V1,
             "worktree": r"D:\wt",
             "session": AGY_SESSION_UUID,
             "model": TEST_MODEL,
@@ -3438,166 +2011,580 @@ mod m37c_tests {
             "allowed": ["src/lib.rs"],
             "changes": [],
             "checks": [],
-            "note": "legacy"
+            "note": "legacy v1",
+            "engineering_verification": {
+                "state": "file_delivery_only",
+                "independent_proof": false
+            }
         })
         .to_string();
-        let legacy: WorktreeDeliverySummary = serde_json::from_str(&legacy_json).unwrap();
-        assert!(legacy.engineering_verification.is_none());
+        match parse_worktree_summary(&v1_json).expect("v1 must remain readable") {
+            ParsedWorktreeSummary::V1(v1) => {
+                assert_eq!(v1.schema, WORKTREE_SUMMARY_SCHEMA_V1);
+                assert!(v1.engineering_verification.is_some());
+            }
+            ParsedWorktreeSummary::V2(_) => panic!("expected V1"),
+        }
 
-        let excerpt = ev.final_response_excerpt.as_ref().unwrap();
-        assert!(excerpt.untrusted);
-        assert!(excerpt.truncated);
-        assert!(excerpt.text.len() <= MAX_RESPONSE_EXCERPT_BYTES);
-        assert!(excerpt.original_bytes > MAX_RESPONSE_EXCERPT_BYTES);
+        let obs = extract_native_observation("", StreamMetadataCounts::default(), 0);
+        let v2 = WorktreeDeliverySummary {
+            schema: WORKTREE_SUMMARY_SCHEMA_V2.to_string(),
+            worktree: r"D:\wt".to_string(),
+            session: AGY_SESSION_UUID.to_string(),
+            model: TEST_MODEL.to_string(),
+            baseline_digest:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            after_digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            head_oid: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            allowed: vec!["src/lib.rs".to_string()],
+            changes: vec![],
+            checks: vec![],
+            note: "v2 facts".to_string(),
+            native_observation: obs,
+        };
+        let v2_json = serde_json::to_string(&v2).unwrap();
+        match parse_worktree_summary(&v2_json).expect("v2 must parse") {
+            ParsedWorktreeSummary::V2(parsed) => {
+                assert_eq!(parsed.schema, WORKTREE_SUMMARY_SCHEMA_V2);
+                assert!(!parsed.native_observation.claims_final_verification);
+                assert!(!parsed.native_observation.independent_proof);
+            }
+            ParsedWorktreeSummary::V1(_) => panic!("expected V2"),
+        }
 
-        let serialized = serde_json::to_string(&ev).unwrap();
-        assert!(serialized.len() < MAX_ANSWER);
-        for forbidden in [
-            "SECRET_MARKER",
-            "sk-1234567890abcdef",
-            "sk-999999999",
-            "eyJhbGciOiJIUzI1NiJ9",
-            "leaked_source_code",
-            "RAW_STDOUT_SECRET_LINE",
-        ] {
-            assert!(
-                !serialized.contains(forbidden),
-                "summary must not leak '{forbidden}'"
+        // Duplicate keys and unknown schemas rejected.
+        assert!(
+            parse_worktree_summary(&v2_json.replace("\"schema\":", "\"schema\":\"x\",\"schema\":"))
+                .is_err()
+        );
+        assert_eq!(
+            parse_worktree_summary(
+                &v2_json.replace(WORKTREE_SUMMARY_SCHEMA_V2, "pairtern.worktree.summary.v99")
+            ),
+            Err("unsupported_summary_schema")
+        );
+    }
+
+    #[test]
+    fn exclusive_worktree_lock_blocks_second_holder_and_releases_on_drop() {
+        let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!("pairtern-wt-lock-{}-{seq}", std::process::id()));
+        let base = root.join("store");
+        let wt = root.join("wt");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+
+        {
+            let _guard = WorktreeLockGuard::acquire(&base, &wt).expect("first lock succeeds");
+            assert_eq!(
+                WorktreeLockGuard::acquire(&base, &wt).err(),
+                Some("worktree_busy")
             );
         }
+        // Released on Drop, so subsequent run can acquire cleanly.
+        let _guard2 = WorktreeLockGuard::acquire(&base, &wt).expect("second lock after drop");
+        drop(_guard2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn m37c_build_only_stale_edit_zero_tests_and_missing_output_are_inconclusive() {
-        let build_ok = "Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nFinished\n";
-        let test_ok = "Duration: 1s\nCommand exited with code 0.\n\nCommand output:\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-
-        // Build only (no tests).
-        let s1 = [
-            init_event(r"D:\wt", "request-review"),
-            write_file_steps(1)[0].clone(),
-            write_file_steps(1)[1].clone(),
-            run_command_steps(2, "cargo build --frozen", Some(false), Some(build_ok))[0].clone(),
-            run_command_steps(2, "cargo build --frozen", Some(false), Some(build_ok))[1].clone(),
-            result_event("Built successfully."),
-        ]
-        .join("\n");
-        let ev1 = extract_engineering_verification(&s1);
-        assert_eq!(
-            ev1.state,
-            EngineeringVerificationState::FailedOrInconclusive
-        );
-        assert_eq!(ev1.reason, "tests_not_observed");
-
-        // Stale verification: file edited AFTER cargo test succeeded.
-        let s2 = [
-            init_event(r"D:\wt", "request-review"),
-            write_file_steps(1)[0].clone(),
-            write_file_steps(1)[1].clone(),
-            run_command_steps(2, "cargo test --frozen", Some(false), Some(test_ok))[0].clone(),
-            run_command_steps(2, "cargo test --frozen", Some(false), Some(test_ok))[1].clone(),
-            write_file_steps(3)[0].clone(),
-            write_file_steps(3)[1].clone(),
-            result_event("Tweaked file after tests."),
-        ]
-        .join("\n");
-        let ev2 = extract_engineering_verification(&s2);
-        assert_eq!(
-            ev2.state,
-            EngineeringVerificationState::FailedOrInconclusive
-        );
-        assert_eq!(ev2.reason, "verification_stale_after_edit");
-
-        // Zero tests passed (filtered out).
-        let zero_tests = "Duration: 1s\nCommand exited with code 0.\n\nCommand output:\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out\n";
-        let s3 = [
-            init_event(r"D:\wt", "request-review"),
-            write_file_steps(1)[0].clone(),
-            write_file_steps(1)[1].clone(),
-            run_command_steps(
-                2,
-                "cargo test --frozen --lib nope",
-                Some(false),
-                Some(zero_tests),
-            )[0]
-            .clone(),
-            run_command_steps(
-                2,
-                "cargo test --frozen --lib nope",
-                Some(false),
-                Some(zero_tests),
-            )[1]
-            .clone(),
-            result_event("cargo test exited 0."),
-        ]
-        .join("\n");
-        let ev3 = extract_engineering_verification(&s3);
-        assert_eq!(
-            ev3.state,
-            EngineeringVerificationState::FailedOrInconclusive
-        );
-        assert_eq!(ev3.reason, "zero_tests_passed");
-
-        // Missing output on run_command.
-        let s4 = [
-            init_event(r"D:\wt", "request-review"),
-            write_file_steps(1)[0].clone(),
-            write_file_steps(1)[1].clone(),
-            run_command_steps(2, "cargo test --frozen", Some(false), None)[0].clone(),
-            run_command_steps(2, "cargo test --frozen", Some(false), None)[1].clone(),
-            result_event("Ran cargo test."),
-        ]
-        .join("\n");
-        let ev4 = extract_engineering_verification(&s4);
-        assert_eq!(
-            ev4.state,
-            EngineeringVerificationState::FailedOrInconclusive
-        );
-        assert_eq!(ev4.reason, "missing_command_output");
-    }
-
-    #[test]
-    fn m37c_existing_validation_errors_remain_failures() {
-        let fx = LocalWorktreeFixture::new("val-err");
-        let req = parse_worktree_request(
-            json!({
-                "worktree": fx.worktree.to_str().unwrap(),
-                "prompt": "edit src/lib.rs",
-                "allowed": ["src/lib.rs"],
-                "timeout_secs": 60
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-        let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
-        let run_id = generate_unique_run_id().unwrap();
-
-        let report = execute_worktree_with_deps(
-            &fx.store_base,
-            &origin,
-            run_id.clone(),
-            &req,
-            TEST_MODEL,
-            |cwd, _, _| {
-                fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
-                let mut lines = vec![init_event(cwd.to_str().unwrap(), "auto")];
-                lines.extend(write_file_steps(1));
-                lines.push(result_event("Edited file."));
-                Ok(lines.join("\n"))
-            },
-            |_| TransportObservation::CleanExit,
+    fn snapshot_skips_git_ignored_caches_without_weakening_same_length_stability_or_gitignore() {
+        let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!("pairtern-wt-ign-{}-{seq}", std::process::id()));
+        let wt = root.join("wt");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::create_dir_all(wt.join("__pycache__")).unwrap();
+        fs::write(wt.join(".gitignore"), "__pycache__/\n").unwrap();
+        fs::write(wt.join("src").join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            wt.join("__pycache__").join("unit.pyc"),
+            b"\x00\xff\xfeignored-binary",
         )
         .unwrap();
 
-        assert_eq!(report.delivery_outcome, DeliveryOutcome::Failure);
-        let grant = claim_handoff(&fx.store_base, origin.context(), &run_id).unwrap();
-        let ev =
-            load_review_evidence(&fx.store_base, origin.context(), &grant.claim_receipt).unwrap();
-        let UntrustedDeliveryEvidence::Development(dev) = ev.untrusted_evidence else {
-            panic!("expected development delivery");
+        let ignored = GitIgnoredEvidence {
+            dirs: BTreeSet::from(["__pycache__".to_string()]),
+            files: BTreeSet::new(),
         };
-        assert!(dev.proposal.is_none());
-        assert_eq!(dev.failure.as_deref(), Some("provider_binding"));
+        let (files1, digest1) =
+            collect_snapshot_files_with_ignored(&wt, Some(&ignored), None).unwrap();
+        assert!(files1.contains_key("src/lib.rs"));
+        assert!(files1.contains_key(".gitignore"));
+        assert!(
+            !files1.keys().any(|k| k.starts_with("__pycache__/")),
+            "ignored cache directory must not be hashed into snapshot"
+        );
+
+        // Mutating ignored cache does not alter snapshot digest.
+        fs::write(
+            wt.join("__pycache__").join("unit.pyc"),
+            b"\x00\xaa\xbbchanged-cache",
+        )
+        .unwrap();
+        let (files2, digest2) =
+            collect_snapshot_files_with_ignored(&wt, Some(&ignored), None).unwrap();
+        assert_eq!(files1, files2);
+        assert_eq!(digest1, digest2);
+
+        // Same-path, same-length edit on a visible file MUST change SHA-256 & snapshot digest.
+        fs::write(wt.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let (files3, digest3) =
+            collect_snapshot_files_with_ignored(&wt, Some(&ignored), None).unwrap();
+        assert_ne!(files1["src/lib.rs"], files3["src/lib.rs"]);
+        assert_ne!(digest1, digest3);
+
+        // Conservative fallback (ignored = None) hashes __pycache__/unit.pyc.
+        let (fallback_files, _) = collect_snapshot_files(&wt).unwrap();
+        assert!(fallback_files.contains_key("__pycache__/unit.pyc"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_pipeline_enforces_p0b_ignored_outputs_rule_drift_and_same_length_stability() {
+        use crate::git_worktree::{
+            GIT_REV_PARSE_ARGS, GIT_STATUS_PORCELAIN_ARGS, GIT_WORKTREE_LIST_ARGS, GitCommandOutput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const HEAD_OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+        struct ScriptedGit {
+            rev_parse: Vec<u8>,
+            wt_list: Vec<u8>,
+            status: Arc<Mutex<Vec<u8>>>,
+            status_calls: Arc<AtomicU64>,
+            on_fourth_status: Option<Box<dyn Fn() + Send + Sync>>,
+        }
+
+        impl GitCommandRunner for ScriptedGit {
+            fn run_readonly(
+                &self,
+                _wt: &Path,
+                args: &[&str],
+            ) -> Result<GitCommandOutput, &'static str> {
+                if args == GIT_REV_PARSE_ARGS {
+                    Ok(GitCommandOutput {
+                        exit_code: 0,
+                        stdout: self.rev_parse.clone(),
+                        stderr_len: 0,
+                    })
+                } else if args == GIT_WORKTREE_LIST_ARGS {
+                    Ok(GitCommandOutput {
+                        exit_code: 0,
+                        stdout: self.wt_list.clone(),
+                        stderr_len: 0,
+                    })
+                } else if args == GIT_STATUS_PORCELAIN_ARGS {
+                    let n = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 4
+                        && let Some(cb) = &self.on_fourth_status
+                    {
+                        cb();
+                    }
+                    Ok(GitCommandOutput {
+                        exit_code: 0,
+                        stdout: self.status.lock().unwrap().clone(),
+                        stderr_len: 0,
+                    })
+                } else {
+                    Err("unexpected_git_subcommand")
+                }
+            }
+        }
+
+        let make_fixture = |label: &str| {
+            let seq = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = env::temp_dir().join(format!(
+                "pairtern-pipe-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let store = root.join("store");
+            let main_wt = root.join("main");
+            let common = main_wt.join(".git");
+            let gitdir = common.join("worktrees").join("wt1");
+            let wt = root.join("linked");
+            fs::create_dir_all(&store).unwrap();
+            fs::create_dir_all(common.join("info")).unwrap();
+            fs::create_dir_all(&gitdir).unwrap();
+            fs::create_dir_all(wt.join("src")).unwrap();
+            fs::write(
+                wt.join(".git"),
+                format!("gitdir: {}\n", gitdir.to_str().unwrap().replace('\\', "/")),
+            )
+            .unwrap();
+            fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", wt.join(".git").to_str().unwrap().replace('\\', "/")),
+            )
+            .unwrap();
+            fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            fs::write(gitdir.join("HEAD"), format!("{HEAD_OID}\n")).unwrap();
+            fs::write(common.join("info").join("exclude"), "# base\n").unwrap();
+            fs::write(wt.join("src").join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+            let rev = format!(
+                "{}\n{}\n{}\ntrue\nfalse\n{HEAD_OID}\n",
+                wt.display(),
+                gitdir.display(),
+                common.display()
+            )
+            .into_bytes();
+            let list = format!(
+                "worktree {}\nHEAD {HEAD_OID}\n\nworktree {}\nHEAD {HEAD_OID}\n",
+                main_wt.display(),
+                wt.display()
+            )
+            .into_bytes();
+            (root, store, common, gitdir, wt, rev, list)
+        };
+
+        let ok_stream = |cwd: &Path, perm: &str, result_obj: serde_json::Value| {
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "event": "init",
+                    "conversation_id": AGY_SESSION_UUID,
+                    "init": {
+                        "model": TEST_MODEL,
+                        "permission_mode": perm,
+                        "cwd": cwd.to_str().unwrap()
+                    }
+                }),
+                json!({
+                    "event": "result",
+                    "conversation_id": AGY_SESSION_UUID,
+                    "result": result_obj
+                })
+            )
+        };
+
+        // 1. P0-B counterexample inside result fails with control_request_rejected and no retry.
+        {
+            let (root, store, _common, _gitdir, wt, rev, list) = make_fixture("p0b");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: None,
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string()],
+                timeout_secs: 60,
+            };
+            let calls = AtomicU64::new(0);
+            let err = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    *status.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "request-review",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "done",
+                                "payment": { "confirmation_required": true },
+                                "approval_request": true
+                            }),
+                        ),
+                        0,
+                    ))
+                },
+            )
+            .expect_err("P0-B counterexample must fail");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(err.code, "control_request_rejected");
+            assert_eq!(
+                err.details.as_ref().unwrap().validated_session.as_deref(),
+                Some(AGY_SESSION_UUID)
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 2. Reinstated m37c: permission_mode "auto" despite valid file edit -> provider_binding.
+        {
+            let (root, store, _common, _gitdir, wt, rev, list) = make_fixture("m37c");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: None,
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string()],
+                timeout_secs: 60,
+            };
+            let err = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    *status.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "auto",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "done"
+                            }),
+                        ),
+                        0,
+                    ))
+                },
+            )
+            .expect_err("auto permission_mode must fail");
+            assert_eq!(err.code, "provider_binding");
+            assert!(err.details.as_ref().unwrap().validated_session.is_none());
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 3. Git-ignored __pycache__/unit.pyc alongside allowed src/lib.rs succeeds without counting cache.
+        {
+            let (root, store, _common, _gitdir, wt, rev, list) = make_fixture("ign-ok");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: None,
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string()],
+                timeout_secs: 60,
+            };
+            let prop = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    fs::create_dir_all(cwd.join("__pycache__")).unwrap();
+                    fs::write(cwd.join("__pycache__").join("unit.pyc"), b"\x00\xff\x01").unwrap();
+                    *status.lock().unwrap() = b" M src/lib.rs\0!! __pycache__/\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "request-review",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "Updated billing comment; 0 errors."
+                            }),
+                        ),
+                        9,
+                    ))
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "ignored cache alongside allowed change must succeed: {}",
+                    e.code
+                )
+            });
+            let summary: WorktreeDeliverySummary = serde_json::from_str(&prop.text).unwrap();
+            assert_eq!(summary.changes.len(), 1);
+            assert_eq!(summary.changes[0].path, "src/lib.rs");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 4. Nested .gitignore rule drift hiding src/sneaky.rs fails with ignore_rules_hid_files.
+        {
+            let (root, store, _common, _gitdir, wt, rev, list) = make_fixture("drift");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: None,
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string(), "src/.gitignore".to_string()],
+                timeout_secs: 60,
+            };
+            let err = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    fs::write(cwd.join("src").join(".gitignore"), "sneaky.rs\n").unwrap();
+                    fs::write(cwd.join("src").join("sneaky.rs"), "pub fn s() {}\n").unwrap();
+                    *status.lock().unwrap() =
+                        b" M src/lib.rs\0?? src/.gitignore\0!! src/sneaky.rs\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "request-review",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "done"
+                            }),
+                        ),
+                        0,
+                    ))
+                },
+            )
+            .expect_err("nested .gitignore hiding file must fail");
+            assert_eq!(err.code, "worktree_git_mismatch");
+            let det = err.details.unwrap();
+            assert_eq!(det.detail_code.as_deref(), Some("ignore_rules_hid_files"));
+            assert!(det.offending_paths.contains(&"src/sneaky.rs".to_string()));
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 5. Admin config.worktree drift fails with worktree_git_changed.
+        {
+            let (root, store, _common, gitdir, wt, rev, list) = make_fixture("admin");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: None,
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string()],
+                timeout_secs: 60,
+            };
+            let err = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    fs::write(gitdir.join("config.worktree"), "[core]\nexcludesFile=x\n").unwrap();
+                    *status.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "request-review",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "done"
+                            }),
+                        ),
+                        0,
+                    ))
+                },
+            )
+            .expect_err("config.worktree drift must fail");
+            assert_eq!(err.code, "worktree_git_changed");
+            assert_eq!(
+                err.details.unwrap().detail_code.as_deref(),
+                Some("git_head_or_admin_changed")
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 6. Same-path same-length edit during stability_recheck fails with worktree_unstable.
+        {
+            let (root, store, _common, _gitdir, wt, rev, list) = make_fixture("stable");
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let lib_path = wt.join("src").join("lib.rs");
+            let runner = ScriptedGit {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+                status_calls: Arc::new(AtomicU64::new(0)),
+                on_fourth_status: Some(Box::new(move || {
+                    // Exact same byte length as "pub fn v() -> u32 { 2 }\n"!
+                    fs::write(&lib_path, "pub fn v() -> u32 { 3 }\n").unwrap();
+                })),
+            };
+            let verified = verify_clean_linked_worktree_with_git(&store, &wt, &runner).unwrap();
+            let req = WorktreeRequest {
+                worktree: wt.to_str().unwrap().to_string(),
+                prompt: "Edit src/lib.rs".to_string(),
+                allowed: vec!["src/lib.rs".to_string()],
+                timeout_secs: 60,
+            };
+            let err = run_worktree_worker_pipeline(
+                &canonicalize_local_dir(&store).unwrap(),
+                "origin-thread-1",
+                &verified,
+                &req,
+                "prompt",
+                TEST_MODEL,
+                Some(&runner),
+                |cwd, _, _| {
+                    fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+                    *status.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+                    Ok((
+                        ok_stream(
+                            cwd,
+                            "request-review",
+                            json!({
+                                "conversation_id": AGY_SESSION_UUID,
+                                "status": "SUCCESS",
+                                "response": "done"
+                            }),
+                        ),
+                        0,
+                    ))
+                },
+            )
+            .expect_err("same-path same-length edit during stability recheck must fail");
+            assert_eq!(err.code, "worktree_unstable");
+            assert_eq!(
+                err.details.unwrap().detail_code.as_deref(),
+                Some("snapshot_drifted")
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

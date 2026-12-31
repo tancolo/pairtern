@@ -42,9 +42,168 @@ const FAILURE_STATUS_VALUES: &[&str] = &[
     "timeout",
     "timed_out",
     "aborted",
+    "approval_required",
+    "requires_approval",
+    "pending_approval",
+    "confirmation_required",
+    "requires_confirmation",
+    "payment_required",
+    "requires_payment",
+    "billing_required",
+    "action_required",
+    "requires_action",
+    "permission_required",
+    "requires_permission",
+    "quota_exceeded",
+    "limit_exceeded",
+    "insufficient_credits",
+    "upgrade_required",
+    "login_required",
+    "auth_required",
+    "unauthorized",
+    "forbidden",
+    "retry_required",
 ];
 const ACCEPTED_FINISHED_REASONS: &[&str] = &["", "stop", "completed", "end_turn"];
 const REQUIRED_PERMISSION_MODE: &str = "request-review";
+const MAX_JSON_SCAN_DEPTH: usize = 16;
+const BENIGN_METADATA_EVENTS: &[&str] = &[
+    "metadata",
+    "usage",
+    "heartbeat",
+    "ping",
+    "telemetry",
+    "metrics",
+    "progress",
+    "keepalive",
+    "session_metadata",
+];
+const BENIGN_ENVELOPE_METADATA_KEYS: &[&str] = &[
+    "timestamp",
+    "ts",
+    "sequence",
+    "seq",
+    "schema_version",
+    "version",
+    "trace_id",
+    "request_id",
+    "client_version",
+    "metadata",
+    "usage",
+];
+const EXACT_CONTROL_OR_PAYMENT_KEYS: &[&str] = &[
+    "action",
+    "actions",
+    "control",
+    "controls",
+    "redirect",
+    "handoff",
+    "consent",
+    "pay",
+    "charge",
+    "charges",
+    "spend",
+    "spending",
+    "credit",
+    "credits",
+    "quota",
+    "account",
+    "accounts",
+    "login",
+    "reauth",
+    "retry",
+    "fallback",
+    "upgrade",
+    "renew",
+    "renewal",
+    "overage",
+    "topup",
+    "subscription",
+    "subscriptions",
+    "purchase",
+    "purchases",
+    "checkout",
+    "billing",
+    "payment",
+    "payments",
+    "approval",
+    "approvals",
+    "confirm",
+    "confirmation",
+    "escalate",
+    "escalation",
+    "toolcalls",
+    "toolinfo",
+    "toolname",
+    "command",
+    "commandline",
+];
+const CONTROL_OR_PAYMENT_KEY_STEMS: &[&str] = &[
+    "payment",
+    "billing",
+    "purchase",
+    "checkout",
+    "spending",
+    "overage",
+    "credit",
+    "topup",
+    "upgrade",
+    "subscription",
+    "raiselimit",
+    "limitincrease",
+    "quotaincrease",
+    "quotaexceeded",
+    "accountswitch",
+    "switchaccount",
+    "autoswitch",
+    "modelprovider",
+    "provideroverride",
+    "fallback",
+    "retry",
+    "approval",
+    "confirm",
+    "consent",
+    "permission",
+    "bypasssandbox",
+    "sandboxbypass",
+    "escalat",
+    "actionrequired",
+    "requiredaction",
+    "nextaction",
+    "useraction",
+    "promptuser",
+    "interactiveprompt",
+    "controlrequest",
+    "loginrequired",
+    "authrequired",
+    "credential",
+    "renew",
+];
+const AMBIGUOUS_METADATA_EXTRA_KEYS: &[&str] = &[
+    "result",
+    "init",
+    "stepupdate",
+    "error",
+    "errorcode",
+    "errormessage",
+    "toolerror",
+    "iserror",
+    "haserror",
+    "failed",
+    "denied",
+    "rejected",
+    "cancelled",
+    "canceled",
+    "timedout",
+    "status",
+];
+
+/// Bounded counts of benign non-control metadata observed in a validated AGY NDJSON stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamMetadataCounts {
+    pub benign_metadata_events: usize,
+    pub benign_metadata_fields: usize,
+}
 
 /// Host-supplied facts and captured AGY NDJSON stream for offline assessment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +273,7 @@ pub enum ExecutionError {
     InvalidResultPayload { line: usize },
     NonSuccessResultStatus { line: usize },
     InvalidFinishedReason { line: usize },
+    ConflictingControlRequest { line: usize },
     InvalidProtocolRecord(ProtocolError),
     InvalidHostContext(HostError),
     HostOriginMismatch,
@@ -225,6 +385,12 @@ impl fmt::Display for ExecutionError {
             Self::InvalidFinishedReason { line } => {
                 write!(f, "unacceptable 'finished_reason' on line {line}")
             }
+            Self::ConflictingControlRequest { line } => {
+                write!(
+                    f,
+                    "conflicting structured control or payment request on line {line}"
+                )
+            }
             Self::InvalidProtocolRecord(err) => write!(f, "invalid protocol record: {err}"),
             Self::InvalidHostContext(err) => write!(f, "invalid host context: {err}"),
             Self::HostOriginMismatch => {
@@ -255,6 +421,7 @@ pub struct CapturedTurn<'a> {
     model: &'a str,
     cwd: &'a str,
     ndjson: &'a str,
+    metadata: StreamMetadataCounts,
 }
 
 impl<'a> CapturedTurn<'a> {
@@ -270,12 +437,13 @@ impl<'a> CapturedTurn<'a> {
         if cwd.trim().is_empty() {
             return Err(ExecutionError::BlankField { field: "cwd" });
         }
-        let session = validate_captured_stream(ndjson, None, model, cwd)?;
+        let (session, metadata) = validate_captured_stream_with_metadata(ndjson, None, model, cwd)?;
         Ok(Self {
             session,
             model,
             cwd,
             ndjson,
+            metadata,
         })
     }
 
@@ -293,6 +461,10 @@ impl<'a> CapturedTurn<'a> {
 
     pub fn ndjson(&self) -> &'a str {
         self.ndjson
+    }
+
+    pub fn metadata(&self) -> StreamMetadataCounts {
+        self.metadata
     }
 
     /// Builds an `Evidence` bound to this captured transcript's exact `session`, `model`,
@@ -609,6 +781,37 @@ pub(crate) fn validate_captured_stream(
     expected_model: &str,
     expected_cwd: &str,
 ) -> Result<SessionUuid, ExecutionError> {
+    validate_captured_stream_with_metadata(ndjson, expected_session, expected_model, expected_cwd)
+        .map(|(session, _)| session)
+}
+
+/// Extracts a strictly validated session UUID from the first `init` envelope only when
+/// `model`, `cwd`, `permission_mode == "request-review"`, and canonical UUID checks all pass.
+/// Never returns unvalidated or partial session strings.
+pub(crate) fn extract_validated_init_session(
+    ndjson: &str,
+    expected_model: &str,
+    expected_cwd: &str,
+) -> Option<SessionUuid> {
+    let first_line = ndjson.lines().next()?;
+    if first_line.trim().is_empty() {
+        return None;
+    }
+    let value: StrictJsonValue = serde_json::from_str(first_line).ok()?;
+    let obj = value.as_object()?;
+    if obj.get("event").and_then(StrictJsonValue::as_str) != Some("init") {
+        return None;
+    }
+    let mut counts = StreamMetadataCounts::default();
+    validate_init_envelope(obj, 1, None, expected_model, expected_cwd, &mut counts).ok()
+}
+
+pub(crate) fn validate_captured_stream_with_metadata(
+    ndjson: &str,
+    expected_session: Option<&SessionUuid>,
+    expected_model: &str,
+    expected_cwd: &str,
+) -> Result<(SessionUuid, StreamMetadataCounts), ExecutionError> {
     if ndjson.is_empty() {
         return Err(ExecutionError::EmptyNdjson);
     }
@@ -616,6 +819,7 @@ pub(crate) fn validate_captured_stream(
     let mut bound_session: Option<SessionUuid> = None;
     let mut saw_result = false;
     let mut steps: BTreeMap<u64, StepState> = BTreeMap::new();
+    let mut counts = StreamMetadataCounts::default();
 
     for (idx, line) in ndjson.lines().enumerate() {
         let line_no = idx + 1;
@@ -652,6 +856,7 @@ pub(crate) fn validate_captured_stream(
                     expected_session,
                     expected_model,
                     expected_cwd,
+                    &mut counts,
                 )?;
                 bound_session = Some(session);
             }
@@ -659,13 +864,19 @@ pub(crate) fn validate_captured_stream(
                 let Some(session) = bound_session.as_ref() else {
                     return Err(ExecutionError::MissingInit);
                 };
-                validate_step_update_envelope(obj, line_no, session.as_str(), &mut steps)?;
+                validate_step_update_envelope(
+                    obj,
+                    line_no,
+                    session.as_str(),
+                    &mut steps,
+                    &mut counts,
+                )?;
             }
             "result" => {
                 let Some(session) = bound_session.as_ref() else {
                     return Err(ExecutionError::MissingInit);
                 };
-                validate_result_envelope(obj, line_no, session.as_str())?;
+                validate_result_envelope(obj, line_no, session.as_str(), &mut counts)?;
                 for (&step_index, state) in &steps {
                     if !matches!(state, StepState::Done { .. }) {
                         return Err(ExecutionError::UnfinishedStep { step_index });
@@ -675,6 +886,13 @@ pub(crate) fn validate_captured_stream(
             }
             "error" => {
                 return Err(ExecutionError::StreamErrorEvent { line: line_no });
+            }
+            other if BENIGN_METADATA_EVENTS.contains(&other) => {
+                let Some(session) = bound_session.as_ref() else {
+                    return Err(ExecutionError::MissingInit);
+                };
+                validate_benign_metadata_envelope(obj, line_no, other, session.as_str())?;
+                counts.benign_metadata_events = counts.benign_metadata_events.saturating_add(1);
             }
             _ => {
                 return Err(ExecutionError::UnknownEnvelope { line: line_no });
@@ -688,26 +906,369 @@ pub(crate) fn validate_captured_stream(
     if !saw_result {
         return Err(ExecutionError::MissingResult);
     }
-    Ok(session)
+    Ok((session, counts))
+}
+
+fn normalize_control_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_control_or_payment_key(key: &str) -> bool {
+    let norm = normalize_control_key(key);
+    if norm.is_empty() {
+        return false;
+    }
+    EXACT_CONTROL_OR_PAYMENT_KEYS.iter().any(|&k| k == norm)
+        || CONTROL_OR_PAYMENT_KEY_STEMS
+            .iter()
+            .any(|&stem| norm.contains(stem))
+}
+
+fn is_ambiguous_control_key(key: &str) -> bool {
+    if is_control_or_payment_key(key) {
+        return true;
+    }
+    let norm = normalize_control_key(key);
+    AMBIGUOUS_METADATA_EXTRA_KEYS.iter().any(|&k| k == norm)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadAnomaly {
+    ConflictingControl,
+    StructuredError,
+    Malformed,
+}
+
+fn scan_object_for_anomalies(
+    map: &BTreeMap<String, StrictJsonValue>,
+    depth: usize,
+    skip_top_keys: &[&str],
+    skip_subtree_keys: &[&str],
+) -> Result<(), PayloadAnomaly> {
+    if depth > MAX_JSON_SCAN_DEPTH {
+        return Err(PayloadAnomaly::ConflictingControl);
+    }
+    for (k, v) in map {
+        if depth == 0 && skip_top_keys.contains(&k.as_str()) {
+            continue;
+        }
+        if is_control_or_payment_key(k) {
+            return Err(PayloadAnomaly::ConflictingControl);
+        }
+        if depth == 0 && skip_subtree_keys.contains(&k.as_str()) {
+            continue;
+        }
+        scan_value_for_anomalies(v, depth + 1)?;
+    }
+    if has_structured_error(map).map_err(|()| PayloadAnomaly::Malformed)? {
+        return Err(PayloadAnomaly::StructuredError);
+    }
+    Ok(())
+}
+
+fn scan_value_for_anomalies(val: &StrictJsonValue, depth: usize) -> Result<(), PayloadAnomaly> {
+    if depth > MAX_JSON_SCAN_DEPTH {
+        return Err(PayloadAnomaly::ConflictingControl);
+    }
+    match val {
+        StrictJsonValue::Null
+        | StrictJsonValue::Bool(_)
+        | StrictJsonValue::Int(_)
+        | StrictJsonValue::Uint(_)
+        | StrictJsonValue::Float
+        | StrictJsonValue::String(_) => Ok(()),
+        StrictJsonValue::Array(items) => {
+            for item in items {
+                scan_value_for_anomalies(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        StrictJsonValue::Object(map) => scan_object_for_anomalies(map, depth, &[], &[]),
+    }
+}
+
+/// Validates a strict text-only proposal NDJSON stream (used by `handoff develop` and
+/// `handoff bundle`), rejecting duplicate JSON keys, conflicting structured control/payment
+/// requests at any depth, tool calls, and ambiguous events before accepting success.
+#[cfg(windows)]
+pub(crate) fn validate_strict_proposal_stream(
+    stream: &str,
+    expected_model: &str,
+    expected_cwd: &std::path::Path,
+    max_answer: usize,
+) -> Result<(String, Option<u64>), &'static str> {
+    let mut session: Option<String> = None;
+    let mut answer: Option<(String, Option<u64>)> = None;
+    let mut counts = StreamMetadataCounts::default();
+
+    for (idx, line) in stream.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.trim().is_empty() {
+            return Err("stream_invalid");
+        }
+        let value: StrictJsonValue = serde_json::from_str(line).map_err(|_| "stream_invalid")?;
+        let obj = value.as_object().ok_or("stream_invalid")?;
+        if answer.is_some() {
+            return Err("after_result");
+        }
+        let event = obj
+            .get("event")
+            .and_then(StrictJsonValue::as_str)
+            .ok_or("unexpected_event")?;
+
+        match event {
+            "init" => {
+                validate_envelope_keys(obj, line_no, "init", &mut counts)
+                    .map_err(|_| "stream_invalid")?;
+                let id = obj
+                    .get("conversation_id")
+                    .and_then(StrictJsonValue::as_str)
+                    .ok_or("session")?;
+                let init = obj
+                    .get("init")
+                    .and_then(StrictJsonValue::as_object)
+                    .ok_or("provider_binding")?;
+                if let Some(nested_conv) = init.get("conversation_id")
+                    && !matches!(nested_conv, StrictJsonValue::Null)
+                    && nested_conv.as_str() != Some(id)
+                {
+                    return Err("provider_binding");
+                }
+                let model = init.get("model").and_then(StrictJsonValue::as_str);
+                let perm = init
+                    .get("permission_mode")
+                    .and_then(StrictJsonValue::as_str);
+                let cwd = init
+                    .get("cwd")
+                    .and_then(StrictJsonValue::as_str)
+                    .ok_or("cwd")?;
+                if session.is_some()
+                    || id.is_empty()
+                    || model != Some(expected_model)
+                    || perm != Some("strict")
+                    || std::path::Path::new(cwd) != expected_cwd
+                {
+                    return Err("provider_binding");
+                }
+                scan_object_for_anomalies(init, 0, &["permission_mode"], &[]).map_err(
+                    |e| match e {
+                        PayloadAnomaly::ConflictingControl => "control_request_rejected",
+                        PayloadAnomaly::StructuredError | PayloadAnomaly::Malformed => {
+                            "provider_binding"
+                        }
+                    },
+                )?;
+                session = Some(id.to_owned());
+            }
+            "step_update" => {
+                let Some(expected_session) = session.as_deref() else {
+                    return Err("unexpected_step");
+                };
+                validate_envelope_keys(obj, line_no, "step_update", &mut counts)
+                    .map_err(|_| "stream_invalid")?;
+                if let Some(top_conv) = obj.get("conversation_id")
+                    && !matches!(top_conv, StrictJsonValue::Null)
+                    && top_conv.as_str() != Some(expected_session)
+                {
+                    return Err("unexpected_step");
+                }
+                let step = obj
+                    .get("step_update")
+                    .and_then(StrictJsonValue::as_object)
+                    .ok_or("unexpected_step")?;
+                if let Some(step_conv) = step.get("conversation_id")
+                    && !matches!(step_conv, StrictJsonValue::Null)
+                    && step_conv.as_str() != Some(expected_session)
+                {
+                    return Err("unexpected_step");
+                }
+                let step_type = step.get("step_type").and_then(StrictJsonValue::as_str);
+                let state = step.get("state").and_then(StrictJsonValue::as_str);
+                let tool_calls_ok = match step.get("tool_calls") {
+                    None | Some(StrictJsonValue::Null) => true,
+                    Some(StrictJsonValue::Array(items)) => items.is_empty(),
+                    Some(_) => false,
+                };
+                if !matches!(
+                    step_type,
+                    Some("user_input" | "agent_response" | "checkpoint")
+                ) || matches!(state, Some("ERROR" | "CANCELED" | "CANCELLED"))
+                    || !tool_calls_ok
+                {
+                    return Err("unexpected_step");
+                }
+                scan_object_for_anomalies(step, 0, &["tool_calls"], &[]).map_err(|e| match e {
+                    PayloadAnomaly::ConflictingControl => "control_request_rejected",
+                    PayloadAnomaly::StructuredError | PayloadAnomaly::Malformed => {
+                        "unexpected_step"
+                    }
+                })?;
+            }
+            "result" => {
+                let Some(expected_session) = session.as_deref() else {
+                    return Err("result_binding");
+                };
+                validate_envelope_keys(obj, line_no, "result", &mut counts)
+                    .map_err(|_| "stream_invalid")?;
+                if let Some(top_conv) = obj.get("conversation_id")
+                    && !matches!(top_conv, StrictJsonValue::Null)
+                    && top_conv.as_str() != Some(expected_session)
+                {
+                    return Err("result_binding");
+                }
+                let res = obj
+                    .get("result")
+                    .and_then(StrictJsonValue::as_object)
+                    .ok_or("result_binding")?;
+                if res.get("conversation_id").and_then(StrictJsonValue::as_str)
+                    != Some(expected_session)
+                    || res.get("status").and_then(StrictJsonValue::as_str) != Some("SUCCESS")
+                {
+                    return Err("result_binding");
+                }
+                scan_object_for_anomalies(res, 0, &[], &[]).map_err(|e| match e {
+                    PayloadAnomaly::ConflictingControl => "control_request_rejected",
+                    PayloadAnomaly::StructuredError | PayloadAnomaly::Malformed => "result_binding",
+                })?;
+                for reason_key in ["finished_reason", "finish_reason"] {
+                    if let Some(reason_val) = res.get(reason_key) {
+                        match reason_val {
+                            StrictJsonValue::Null => {}
+                            StrictJsonValue::String(s)
+                                if ACCEPTED_FINISHED_REASONS
+                                    .iter()
+                                    .any(|ok| s.eq_ignore_ascii_case(ok)) => {}
+                            _ => return Err("result_binding"),
+                        }
+                    }
+                }
+                let text = res
+                    .get("response")
+                    .and_then(StrictJsonValue::as_str)
+                    .ok_or("empty_response")?
+                    .trim();
+                if text.is_empty() || text.len() > max_answer {
+                    return Err("response_size");
+                }
+                let total_tokens = res
+                    .get("usage")
+                    .and_then(StrictJsonValue::as_object)
+                    .and_then(|u| u.get("total_tokens"))
+                    .and_then(StrictJsonValue::as_u64);
+                answer = Some((text.to_string(), total_tokens));
+            }
+            "error" => return Err("provider_error"),
+            other if BENIGN_METADATA_EVENTS.contains(&other) => {
+                let Some(expected_session) = session.as_deref() else {
+                    return Err("unexpected_event");
+                };
+                validate_benign_metadata_envelope(obj, line_no, other, expected_session).map_err(
+                    |err| match err {
+                        ExecutionError::StreamErrorEvent { .. } => "provider_error",
+                        ExecutionError::SessionMismatch { .. } => "provider_binding",
+                        _ => "stream_invalid",
+                    },
+                )?;
+            }
+            _ => return Err("unexpected_event"),
+        }
+    }
+
+    answer.ok_or("missing_result")
+}
+
+fn validate_benign_metadata_value(
+    val: &StrictJsonValue,
+    line: usize,
+    depth: usize,
+) -> Result<(), ExecutionError> {
+    if depth > 4 {
+        return Err(ExecutionError::UnknownEnvelopeField { line });
+    }
+    match val {
+        StrictJsonValue::Null
+        | StrictJsonValue::Bool(_)
+        | StrictJsonValue::Int(_)
+        | StrictJsonValue::Uint(_)
+        | StrictJsonValue::Float
+        | StrictJsonValue::String(_) => Ok(()),
+        StrictJsonValue::Array(_) => Err(ExecutionError::UnknownEnvelopeField { line }),
+        StrictJsonValue::Object(map) => {
+            if has_structured_error(map)
+                .map_err(|()| ExecutionError::UnknownEnvelopeField { line })?
+            {
+                return Err(ExecutionError::StreamErrorEvent { line });
+            }
+            for (k, v) in map {
+                if is_ambiguous_control_key(k) {
+                    return Err(ExecutionError::UnknownEnvelopeField { line });
+                }
+                validate_benign_metadata_value(v, line, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_benign_metadata_envelope(
+    obj: &BTreeMap<String, StrictJsonValue>,
+    line: usize,
+    event_name: &str,
+    expected_session: &str,
+) -> Result<(), ExecutionError> {
+    if has_structured_error(obj).map_err(|()| ExecutionError::UnknownEnvelopeField { line })? {
+        return Err(ExecutionError::StreamErrorEvent { line });
+    }
+    if let Some(top_conv_val) = obj.get("conversation_id")
+        && !matches!(top_conv_val, StrictJsonValue::Null)
+    {
+        let top_conv = top_conv_val
+            .as_str()
+            .ok_or(ExecutionError::MalformedNdjsonLine { line })?;
+        if top_conv != expected_session {
+            return Err(ExecutionError::SessionMismatch { line });
+        }
+    }
+    for (key, value) in obj {
+        match key.as_str() {
+            "event" | "conversation_id" => {}
+            k if k == event_name || BENIGN_ENVELOPE_METADATA_KEYS.contains(&k) => {
+                validate_benign_metadata_value(value, line, 0)?;
+            }
+            _ => return Err(ExecutionError::UnknownEnvelopeField { line }),
+        }
+    }
+    Ok(())
 }
 
 fn validate_envelope_keys(
     obj: &BTreeMap<String, StrictJsonValue>,
     line: usize,
     payload_key: &str,
+    counts: &mut StreamMetadataCounts,
 ) -> Result<(), ExecutionError> {
     for (key, value) in obj {
         match key.as_str() {
             "event" | "conversation_id" => {}
             k if k == payload_key => {}
-            "timestamp" => match value {
-                StrictJsonValue::Null
-                | StrictJsonValue::String(_)
-                | StrictJsonValue::Uint(_)
-                | StrictJsonValue::Int(_)
-                | StrictJsonValue::Float => {}
-                _ => return Err(ExecutionError::MalformedNdjsonLine { line }),
-            },
+            "timestamp" => {
+                match value {
+                    StrictJsonValue::Null
+                    | StrictJsonValue::String(_)
+                    | StrictJsonValue::Uint(_)
+                    | StrictJsonValue::Int(_)
+                    | StrictJsonValue::Float => {}
+                    _ => return Err(ExecutionError::MalformedNdjsonLine { line }),
+                }
+                counts.benign_metadata_fields = counts.benign_metadata_fields.saturating_add(1);
+            }
+            k if BENIGN_ENVELOPE_METADATA_KEYS.contains(&k) => {
+                validate_benign_metadata_value(value, line, 0)?;
+                counts.benign_metadata_fields = counts.benign_metadata_fields.saturating_add(1);
+            }
             _ => return Err(ExecutionError::UnknownEnvelopeField { line }),
         }
     }
@@ -720,8 +1281,9 @@ fn validate_init_envelope(
     expected_session: Option<&SessionUuid>,
     expected_model: &str,
     expected_cwd: &str,
+    counts: &mut StreamMetadataCounts,
 ) -> Result<SessionUuid, ExecutionError> {
-    validate_envelope_keys(obj, line, "init")?;
+    validate_envelope_keys(obj, line, "init", counts)?;
 
     let top_conv = obj
         .get("conversation_id")
@@ -783,6 +1345,13 @@ fn validate_init_envelope(
         return Err(ExecutionError::InvalidInitPayload { line });
     }
 
+    scan_object_for_anomalies(init, 0, &["permission_mode"], &[]).map_err(|e| match e {
+        PayloadAnomaly::ConflictingControl => ExecutionError::ConflictingControlRequest { line },
+        PayloadAnomaly::StructuredError | PayloadAnomaly::Malformed => {
+            ExecutionError::InvalidInitPayload { line }
+        }
+    })?;
+
     Ok(session)
 }
 
@@ -791,8 +1360,9 @@ fn validate_step_update_envelope(
     line: usize,
     expected_session: &str,
     steps: &mut BTreeMap<u64, StepState>,
+    counts: &mut StreamMetadataCounts,
 ) -> Result<(), ExecutionError> {
-    validate_envelope_keys(obj, line, "step_update")?;
+    validate_envelope_keys(obj, line, "step_update", counts)?;
 
     if let Some(top_conv_val) = obj.get("conversation_id")
         && !matches!(top_conv_val, StrictJsonValue::Null)
@@ -850,6 +1420,17 @@ fn validate_step_update_envelope(
         return Err(ExecutionError::StepError { line, step_index });
     }
 
+    let skip_step_keys: &[&str] = if kind == StepKind::Tool {
+        &["tool_name", "tool_info"]
+    } else {
+        &[]
+    };
+    scan_object_for_anomalies(update, 0, skip_step_keys, &[]).map_err(|e| match e {
+        PayloadAnomaly::ConflictingControl => ExecutionError::ConflictingControlRequest { line },
+        PayloadAnomaly::StructuredError => ExecutionError::StepError { line, step_index },
+        PayloadAnomaly::Malformed => ExecutionError::InvalidStepUpdate { line },
+    })?;
+
     match kind {
         StepKind::Tool => {
             let (tool_name, call_id) = extract_and_validate_tool_info(update, line, step_index)?;
@@ -884,6 +1465,13 @@ fn extract_and_validate_tool_info(
             {
                 return Err(ExecutionError::StepError { line, step_index });
             }
+            scan_object_for_anomalies(info, 0, &[], &["parameters"]).map_err(|e| match e {
+                PayloadAnomaly::ConflictingControl => {
+                    ExecutionError::ConflictingControlRequest { line }
+                }
+                PayloadAnomaly::StructuredError => ExecutionError::StepError { line, step_index },
+                PayloadAnomaly::Malformed => ExecutionError::InvalidStepUpdate { line },
+            })?;
             if let Some(StrictJsonValue::Object(result_obj)) = info.get("result")
                 && has_structured_error(result_obj)
                     .map_err(|()| ExecutionError::InvalidStepUpdate { line })?
@@ -1052,8 +1640,9 @@ fn validate_result_envelope(
     obj: &BTreeMap<String, StrictJsonValue>,
     line: usize,
     expected_session: &str,
+    counts: &mut StreamMetadataCounts,
 ) -> Result<(), ExecutionError> {
-    validate_envelope_keys(obj, line, "result")?;
+    validate_envelope_keys(obj, line, "result", counts)?;
 
     if let Some(top_conv_val) = obj.get("conversation_id")
         && !matches!(top_conv_val, StrictJsonValue::Null)
@@ -1087,16 +1676,18 @@ fn validate_result_envelope(
         return Err(ExecutionError::NonSuccessResultStatus { line });
     }
 
+    scan_object_for_anomalies(res, 0, &[], &[]).map_err(|e| match e {
+        PayloadAnomaly::ConflictingControl => ExecutionError::ConflictingControlRequest { line },
+        PayloadAnomaly::StructuredError => ExecutionError::NonSuccessResultStatus { line },
+        PayloadAnomaly::Malformed => ExecutionError::InvalidResultPayload { line },
+    })?;
+
     let response = res
         .get("response")
         .and_then(StrictJsonValue::as_str)
         .ok_or(ExecutionError::InvalidResultPayload { line })?;
     if response.trim().is_empty() {
         return Err(ExecutionError::InvalidResultPayload { line });
-    }
-
-    if has_structured_error(res).map_err(|()| ExecutionError::InvalidResultPayload { line })? {
-        return Err(ExecutionError::NonSuccessResultStatus { line });
     }
 
     for reason_key in ["finished_reason", "finish_reason"] {
@@ -1173,7 +1764,7 @@ enum StrictJsonValue {
     Uint(u64),
     Float,
     String(String),
-    Array,
+    Array(Vec<StrictJsonValue>),
     Object(BTreeMap<String, StrictJsonValue>),
 }
 
@@ -1251,8 +1842,11 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
             where
                 A: SeqAccess<'de>,
             {
-                while seq.next_element::<StrictJsonValue>()?.is_some() {}
-                Ok(StrictJsonValue::Array)
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<StrictJsonValue>()? {
+                    items.push(item);
+                }
+                Ok(StrictJsonValue::Array(items))
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>

@@ -3,7 +3,11 @@ use super::{NativeTransport, TrustedLaunchPolicy, trusted_path};
 use crate::{
     HandoffStartReport,
     development::{Job, MAX_ANSWER, MAX_PROMPT, Proposal},
-    execution::{ExecutionError, validate_captured_stream},
+    execution::{
+        ExecutionError, extract_validated_init_session, validate_captured_stream,
+        validate_strict_proposal_stream,
+    },
+    notification::reject_duplicate_json_keys,
     trusted::OriginBinding,
 };
 use serde::Deserialize;
@@ -27,23 +31,104 @@ use std::{
 };
 
 type Check<T> = Result<T, &'static str>;
-pub(super) const MODEL: &str = "gemini-4-neon-high";
-const VERSION: &str = "1.6.5";
+pub const MODEL: &str = "gemini-4-neon-high";
+pub const DEFAULT_VERIFIED_AGY_VERSION: &str = "1.6.5";
 const MIN_CAPTURE_TIMEOUT_SECS: u64 = 1;
 const MAX_CAPTURE_TIMEOUT_SECS: u64 = 2700;
+const MAX_PROFILE_BYTES: u64 = 8192;
+const MAX_AGY_VERSION_BYTES: usize = 64;
+const MAX_PROJECT_INSTRUCTION_BYTES: u64 = 256 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMode {
+    Proposal,
+    Worktree,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     agy: String,
     agy_sha512: String,
-    account_sha256: String,
+    #[serde(default)]
+    agy_version: Option<String>,
+    #[serde(default, rename = "account_sha256")]
+    _legacy_account: Option<serde::de::IgnoredAny>,
     codex: String,
     codex_sha256: String,
+    #[serde(default)]
+    git: Option<String>,
+    #[serde(default)]
+    git_sha256: Option<String>,
 }
+
+impl Profile {
+    fn expected_agy_version(&self) -> &str {
+        self.agy_version
+            .as_deref()
+            .unwrap_or(DEFAULT_VERIFIED_AGY_VERSION)
+    }
+
+    fn git_pin(&self) -> Option<(&Path, &str)> {
+        match (self.git.as_deref(), self.git_sha256.as_deref()) {
+            (Some(path), Some(hash)) => Some((Path::new(path), hash)),
+            _ => None,
+        }
+    }
+}
+
+fn is_valid_version_string(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_AGY_VERSION_BYTES
+        && version == version.trim()
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_profile_bytes(bytes: &[u8]) -> Check<Profile> {
+    require(
+        !bytes.is_empty() && bytes.len() as u64 <= MAX_PROFILE_BYTES,
+        "profile_invalid",
+    )?;
+    let text = std::str::from_utf8(bytes).map_err(|_| "profile_invalid")?;
+    let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    require(trimmed.starts_with('{'), "profile_invalid")?;
+    reject_duplicate_json_keys(text).map_err(|_| "profile_invalid")?;
+    let profile: Profile = serde_json::from_str(text).map_err(|_| "profile_invalid")?;
+    if let Some(version) = profile.agy_version.as_deref() {
+        require(is_valid_version_string(version), "profile_invalid")?;
+    }
+    match (profile.git.as_deref(), profile.git_sha256.as_deref()) {
+        (None, None) => {}
+        (Some(git_path), Some(git_hash)) => {
+            require(
+                !git_path.trim().is_empty() && is_lower_hex(git_hash, 64),
+                "profile_invalid",
+            )?;
+        }
+        _ => return Err("profile_invalid"),
+    }
+    Ok(profile)
+}
+
+/// Validates a `live.json` profile payload offline and returns the resolved expected AGY version
+/// (either the explicit user-confirmed `agy_version` or `DEFAULT_VERIFIED_AGY_VERSION`).
+pub fn validate_profile_json(bytes: &[u8]) -> Check<String> {
+    let profile = parse_profile_bytes(bytes)?;
+    Ok(profile.expected_agy_version().to_string())
+}
+
 fn require(ok: bool, code: &'static str) -> Check<()> {
     if ok { Ok(()) } else { Err(code) }
 }
+
 fn settings() -> String {
     let deny: Vec<_> = [
         "command",
@@ -56,12 +141,130 @@ fn settings() -> String {
     ]
     .map(|s| format!("{s}(*)"))
     .into();
-    json!({"useG1Credits":false,"modelProvider":"","agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"enableTerminalSandbox":true,"disableSlashCommands":true,"permissions":{"deny":deny}}).to_string()
+    json!({
+        "useG1Credits": false,
+        "modelProvider": "",
+        "agentMode": "",
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "disableSlashCommands": true,
+        "permissions": { "deny": deny }
+    })
+    .to_string()
 }
+
+fn worktree_settings() -> String {
+    json!({
+        "useG1Credits": false,
+        "modelProvider": "",
+        "allowNonWorkspaceAccess": false,
+        "enableTerminalSandbox": true,
+        "disableSlashCommands": true,
+        "permissions": {
+            "deny": [
+                "read_url(*)",
+                "execute_url(*)",
+                "mcp(*)",
+                "download_url(*)"
+            ]
+        }
+    })
+    .to_string()
+}
+
+pub fn proposal_settings_json() -> String {
+    settings()
+}
+
+pub fn worktree_settings_json() -> String {
+    worktree_settings()
+}
+
+pub fn preflight_cli_args() -> [&'static str; 1] {
+    ["--version"]
+}
+
+pub fn proposal_invocation_args(settings_json: &str) -> [&str; 13] {
+    [
+        "--no-server",
+        "--sandbox",
+        "--disable-slash-commands",
+        "--settings",
+        settings_json,
+        "--model",
+        MODEL,
+        "--print-timeout",
+        "240s",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+}
+
+pub fn worktree_invocation_args(settings_json: &str) -> [&str; 13] {
+    [
+        "--no-server",
+        "--sandbox",
+        "--disable-slash-commands",
+        "--settings",
+        settings_json,
+        "--model",
+        MODEL,
+        "--print-timeout",
+        "0",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+}
+
 fn variable(key: &str) -> Check<String> {
     env::var(key).map_err(|_| "environment_missing")
 }
-fn check_context(home: &Path, cwd: &Path) -> Check<()> {
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & 0x400 != 0)
+}
+
+fn validate_trusted_instruction_file(path: &Path) -> Check<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "workspace_context")?;
+    require(
+        !is_reparse_or_symlink(&meta)
+            && meta.is_file()
+            && meta.len() <= MAX_PROJECT_INSTRUCTION_BYTES,
+        "workspace_context",
+    )?;
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(|_| "workspace_context")?;
+    let handle_meta = file.metadata().map_err(|_| "workspace_context")?;
+    require(
+        !is_reparse_or_symlink(&handle_meta) && handle_meta.is_file(),
+        "workspace_context",
+    )?;
+    file.take(MAX_PROJECT_INSTRUCTION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "workspace_context")?;
+    require(
+        bytes.len() as u64 <= MAX_PROJECT_INSTRUCTION_BYTES
+            && !bytes.contains(&0)
+            && std::str::from_utf8(&bytes).is_ok(),
+        "workspace_context",
+    )?;
+    Ok(())
+}
+
+/// Audits global `.gemini` configuration and workspace/ancestor context isolation.
+///
+/// - `ContextMode::Proposal` stays minimal and rejects all instruction/agent/hooks files in
+///   `cwd` and its ancestors.
+/// - `ContextMode::Worktree` permits regular non-reparse UTF-8 `AGENTS.md` and `GEMINI.md`
+///   trusted project instruction files inside `cwd`, while rejecting hooks/settings/agent dirs
+///   inside `cwd` (`workspace_hooks_or_settings`) and rejecting any instruction/agent/hooks/
+///   settings files in ancestor directories above `cwd` (`ancestor_context_risk`).
+pub fn check_context_for_mode(home: &Path, cwd: &Path, mode: ContextMode) -> Check<()> {
     let gemini = home.join(".gemini");
     for item in [
         "GEMINI.md",
@@ -96,44 +299,77 @@ fn check_context(home: &Path, cwd: &Path) -> Check<()> {
             "settings",
         )?;
     }
-    for dir in cwd.ancestors() {
-        for name in [
-            "GEMINI.md",
-            "AGENTS.md",
-            ".agent",
-            ".agents",
-            ".gemini",
-            "docker.exe",
-        ] {
-            if dir == home && matches!(name, ".gemini" | ".agents") {
-                continue;
+
+    match mode {
+        ContextMode::Proposal => {
+            for dir in cwd.ancestors() {
+                for name in [
+                    "GEMINI.md",
+                    "AGENTS.md",
+                    ".agent",
+                    ".agents",
+                    ".gemini",
+                    "hooks.json",
+                    "docker.exe",
+                ] {
+                    if dir.as_os_str().eq_ignore_ascii_case(home.as_os_str())
+                        && matches!(name, ".gemini" | ".agents")
+                    {
+                        continue;
+                    }
+                    require(
+                        !dir.join(name).try_exists().map_err(|_| "context")?,
+                        "workspace_context",
+                    )?;
+                }
+            }
+        }
+        ContextMode::Worktree => {
+            // Inside the worktree root: allow trusted regular UTF-8 project instruction files,
+            // but block hooks/settings/agent directories and shadowed docker.exe.
+            for instr in ["AGENTS.md", "GEMINI.md"] {
+                let path = cwd.join(instr);
+                if path.try_exists().map_err(|_| "context")? {
+                    validate_trusted_instruction_file(&path)?;
+                }
+            }
+            for risk_name in [".gemini", ".agent", ".agents", "hooks.json"] {
+                require(
+                    !cwd.join(risk_name).try_exists().map_err(|_| "context")?,
+                    "workspace_hooks_or_settings",
+                )?;
             }
             require(
-                !dir.join(name).try_exists().map_err(|_| "context")?,
+                !cwd.join("docker.exe").try_exists().map_err(|_| "context")?,
                 "workspace_context",
             )?;
+
+            // Any instruction, hooks, settings, agent dir, or docker.exe in a strict ancestor
+            // directory above the worktree is rejected as ancestor context risk.
+            for dir in cwd.ancestors().skip(1) {
+                for name in [
+                    "GEMINI.md",
+                    "AGENTS.md",
+                    ".agent",
+                    ".agents",
+                    ".gemini",
+                    "hooks.json",
+                    "docker.exe",
+                ] {
+                    if dir.as_os_str().eq_ignore_ascii_case(home.as_os_str())
+                        && matches!(name, ".gemini" | ".agents")
+                    {
+                        continue;
+                    }
+                    require(
+                        !dir.join(name).try_exists().map_err(|_| "context")?,
+                        "ancestor_context_risk",
+                    )?;
+                }
+            }
         }
     }
     Ok(())
-}
-
-fn worktree_settings() -> String {
-    json!({
-        "useG1Credits": false,
-        "modelProvider": "",
-        "allowNonWorkspaceAccess": false,
-        "enableTerminalSandbox": true,
-        "disableSlashCommands": true,
-        "permissions": {
-            "deny": [
-                "read_url(*)",
-                "execute_url(*)",
-                "mcp(*)",
-                "download_url(*)"
-            ]
-        }
-    })
-    .to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +567,12 @@ struct Client<'a> {
     settings: String,
     env_profile: EnvProfile,
 }
+
+struct CallOutput {
+    stdout: String,
+    stderr_bytes: u64,
+}
+
 fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
     let mut bytes = Vec::new();
     stream
@@ -340,8 +582,51 @@ fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
     require(bytes.len() as u64 <= limit, "provider_limit")?;
     Ok(bytes)
 }
+
+fn has_minimal_stderr_warning(stderr_text: &str) -> bool {
+    let lower = stderr_text.to_ascii_lowercase();
+    [
+        "agy_error",
+        "denied",
+        "permission",
+        "invalid",
+        "fallback",
+        "unauthorized",
+        "billing",
+        "quota",
+        "forbidden",
+        "failed",
+        "failure",
+        "error",
+        "timeout",
+        "timed out",
+        "timed_out",
+        "deadline exceeded",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+/// Evaluates bounded stderr bytes for Worktree vs Minimal mode.
+///
+/// In Worktree mode, broad stderr substring matching is deliberately removed; size bounds,
+/// UTF-8 validity, process timeouts, nonzero exits, and structured NDJSON stream validation
+/// govern acceptance instead.
+pub(crate) fn evaluate_stderr_policy(is_worktree_mode: bool, stderr_bytes: &[u8]) -> Check<u64> {
+    let text = std::str::from_utf8(stderr_bytes).map_err(|_| "provider_encoding")?;
+    if !is_worktree_mode {
+        require(!has_minimal_stderr_warning(text), "provider_warning")?;
+    }
+    Ok(stderr_bytes.len() as u64)
+}
+
 impl Client<'_> {
-    fn call(&self, args: &[&str], input: Option<Vec<u8>>, seconds: u64) -> Check<String> {
+    fn call_with_meta(
+        &self,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        seconds: u64,
+    ) -> Check<CallOutput> {
         let process_cwd = env::current_dir().ok();
         let env_pairs = build_client_env_from_lookup(
             self.env_profile,
@@ -366,6 +651,7 @@ impl Client<'_> {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
+        let is_worktree = self.env_profile == EnvProfile::WorktreeDev;
         let result = (|| {
             let out = tx.clone();
             thread::Builder::new()
@@ -387,6 +673,7 @@ impl Client<'_> {
                 })
                 .map_err(|_| "writer")?;
             let mut output = String::new();
+            let mut stderr_bytes = 0u64;
             for _ in 0..3 {
                 let (kind, bytes) = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -394,40 +681,20 @@ impl Client<'_> {
                         RecvTimeoutError::Timeout => "provider_timeout",
                         RecvTimeoutError::Disconnected => "provider_io",
                     })?;
-                let s = String::from_utf8(bytes?).map_err(|_| "provider_encoding")?;
+                let raw = bytes?;
                 if kind == 0 {
-                    output = s;
+                    output = String::from_utf8(raw).map_err(|_| "provider_encoding")?;
                 } else if kind == 1 {
-                    let lower = s.to_ascii_lowercase();
-                    require(
-                        ![
-                            "agy_error",
-                            "denied",
-                            "permission",
-                            "invalid",
-                            "fallback",
-                            "unauthorized",
-                            "billing",
-                            "quota",
-                            "forbidden",
-                            "failed",
-                            "failure",
-                            "error",
-                            "timeout",
-                            "timed out",
-                            "timed_out",
-                            "deadline exceeded",
-                        ]
-                        .iter()
-                        .any(|w| lower.contains(w)),
-                        "provider_warning",
-                    )?;
+                    stderr_bytes = evaluate_stderr_policy(is_worktree, &raw)?;
                 }
             }
             loop {
                 if let Some(status) = child.try_wait().map_err(|_| "provider_io")? {
                     require(status.success(), "provider_exit")?;
-                    return Ok(output);
+                    return Ok(CallOutput {
+                        stdout: output,
+                        stderr_bytes,
+                    });
                 }
                 require(Instant::now() < deadline, "provider_timeout")?;
                 thread::sleep(Duration::from_millis(20));
@@ -439,57 +706,25 @@ impl Client<'_> {
         }
         result
     }
-    fn preflight(&self, account: &str) -> Check<()> {
-        require(
-            self.call(&["--version"], None, 30)?.trim() == VERSION,
-            "provider_version",
-        )?;
-        let login = self.call(&["login", "--status"], None, 45)?;
-        let email = login
-            .lines()
-            .find_map(|l| {
-                l.trim()
-                    .strip_prefix("Signed in as ")?
-                    .trim_end_matches('.')
-                    .strip_suffix(" (Google OAuth)")
-            })
-            .ok_or("oauth")?;
-        require(
-            format!("{:x}", Sha256::digest(email.as_bytes())) == account,
-            "account",
-        )?;
-        require(
-            self.call(&["models"], None, 45)?
-                .lines()
-                .any(|l| l.split_whitespace().next() == Some(MODEL)),
-            "model",
-        )?;
-        let data = self.call(&["--settings", &self.settings, "usage", "--json"], None, 45)?;
-        quota(&serde_json::from_str(&data).map_err(|_| "usage")?)
+
+    fn call(&self, args: &[&str], input: Option<Vec<u8>>, seconds: u64) -> Check<String> {
+        self.call_with_meta(args, input, seconds).map(|o| o.stdout)
     }
+
+    fn preflight(&self, expected_version: &str) -> Check<()> {
+        let args = preflight_cli_args();
+        require(
+            self.call(&args, None, 30)?.trim() == expected_version,
+            "provider_version",
+        )
+    }
+
     fn propose(&self, prompt: &str) -> Check<Proposal> {
         let mut bytes = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
             .map_err(|_| "prompt")?;
         bytes.push(b'\n');
-        let response = self.call(
-            &[
-                "--no-server",
-                "--sandbox",
-                "--disable-slash-commands",
-                "--settings",
-                &self.settings,
-                "--model",
-                MODEL,
-                "--print-timeout",
-                "240s",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ],
-            Some(bytes),
-            260,
-        )?;
+        let args = proposal_invocation_args(&self.settings);
+        let response = self.call(&args, Some(bytes), 260)?;
         require(
             fs::read_dir(self.cwd).is_ok_and(|mut r| r.next().is_none()),
             "workspace_changed",
@@ -497,96 +732,18 @@ impl Client<'_> {
         parse(&response, self.cwd)
     }
 }
-fn quota(v: &Value) -> Check<()> {
-    let groups = v["command"]["data"]["groups"].as_array().ok_or("usage")?;
-    let mut found = groups.iter().filter(|g| g["name"] == "Gemini Models");
-    let buckets = found.next().ok_or("usage")?["buckets"]
-        .as_array()
-        .ok_or("usage")?;
-    require(
-        v["status"] == "SUCCESS"
-            && v["num_turns"] == 0
-            && found.next().is_none()
-            && buckets.len() == 2
-            && ["gemini-5h", "gemini-weekly"].iter().all(|id| {
-                buckets.iter().any(|b| {
-                    b["id"] == *id
-                        && b["remaining_fraction"]
-                            .as_f64()
-                            .is_some_and(|f| (0.10..=1.).contains(&f))
-                })
-            }),
-        "quota_low_or_unknown",
-    )
-}
+
 fn parse(stream: &str, cwd: &Path) -> Check<Proposal> {
-    let mut session = None;
-    let mut answer = None;
-    for line in stream.lines() {
-        let e: Value = serde_json::from_str(line).map_err(|_| "stream_invalid")?;
-        require(answer.is_none(), "after_result")?;
-        match e["event"].as_str() {
-            Some("init") => {
-                let init = &e["init"];
-                let id = e["conversation_id"].as_str().ok_or("session")?;
-                require(
-                    session.is_none()
-                        && !id.is_empty()
-                        && init["model"] == MODEL
-                        && init["permission_mode"] == "strict"
-                        && Path::new(init["cwd"].as_str().ok_or("cwd")?) == cwd,
-                    "provider_binding",
-                )?;
-                session = Some(id.to_owned());
-            }
-            Some("step_update") => {
-                let step = &e["step_update"];
-                require(
-                    session.is_some()
-                        && step
-                            .get("conversation_id")
-                            .is_none_or(|s| s.as_str() == session.as_deref())
-                        && matches!(
-                            step["step_type"].as_str(),
-                            Some("user_input" | "agent_response" | "checkpoint")
-                        )
-                        && !matches!(
-                            step["state"].as_str(),
-                            Some("ERROR" | "CANCELED" | "CANCELLED")
-                        )
-                        && step
-                            .get("tool_calls")
-                            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
-                    "unexpected_step",
-                )?;
-            }
-            Some("result") => {
-                let r = &e["result"];
-                require(
-                    session.is_some()
-                        && r["conversation_id"].as_str() == session.as_deref()
-                        && r["status"] == "SUCCESS",
-                    "result_binding",
-                )?;
-                let text = r["response"].as_str().ok_or("empty_response")?.trim();
-                require(
-                    !text.is_empty() && text.len() <= MAX_ANSWER,
-                    "response_size",
-                )?;
-                answer = Some(Proposal {
-                    text: text.into(),
-                    model: MODEL.into(),
-                    total_tokens: r["usage"]["total_tokens"].as_u64(),
-                });
-            }
-            _ => return Err("unexpected_event"),
-        }
-    }
-    answer.ok_or("missing_result")
+    let (text, total_tokens) = validate_strict_proposal_stream(stream, MODEL, cwd, MAX_ANSWER)?;
+    Ok(Proposal {
+        text,
+        model: MODEL.into(),
+        total_tokens,
+    })
 }
 
 fn decode_hash(s: &str) -> Check<[u8; 32]> {
-    require(s.len() == 64 && s.is_ascii(), "host_pin")?;
+    require(is_lower_hex(s, 64), "host_pin")?;
     let mut bytes = [0; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
         *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "host_pin")?;
@@ -594,35 +751,26 @@ fn decode_hash(s: &str) -> Check<[u8; 32]> {
     Ok(bytes)
 }
 
+fn load_profile_from_home(home: &Path) -> Check<(PathBuf, Profile)> {
+    let root = home.join(".pairtern-live");
+    let path = root.join("live.json");
+    require(
+        trusted_path(&path)
+            && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_PROFILE_BYTES),
+        "profile_missing",
+    )?;
+    let bytes = fs::read(&path).map_err(|_| "profile")?;
+    let profile = parse_profile_bytes(&bytes)?;
+    Ok((root, profile))
+}
+
 /// Only a trusted local caller supplies the process environment and private home.
 fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>> {
     let raw = variable("CODEX_THREAD_ID")?;
     let binding = OriginBinding::resolve(Some(&raw)).map_err(|_| "origin_invalid")?;
     let home = PathBuf::from(variable("USERPROFILE")?);
-    let root = home.join(".pairtern-live");
-    let path = root.join("live.json");
-    require(
-        trusted_path(&path) && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 8192),
-        "profile_missing",
-    )?;
-    let profile: Profile = serde_json::from_slice(&fs::read(path).map_err(|_| "profile")?)
-        .map_err(|_| "profile_invalid")?;
-    let keys = [
-        "SYSTEMROOT",
-        "WINDIR",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TEMP",
-        "TMP",
-        "USERNAME",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "PROGRAMDATA",
-        "COMSPEC",
-        "PROCESSOR_ARCHITECTURE",
-    ];
-    let vars: Vec<_> = keys
+    let (root, profile) = load_profile_from_home(&home)?;
+    let vars: Vec<_> = BASE_ENV_KEYS
         .iter()
         .filter_map(|k| env::var(k).ok().map(|v| (*k, v)))
         .collect();
@@ -638,24 +786,10 @@ fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>
     };
     let _host = policy.verify().ok_or("host_changed")?;
     let exe = Path::new(&profile.agy);
-    require(
-        trusted_path(exe) && exe.file_name().and_then(|n| n.to_str()) == Some("agy.exe"),
-        "provider_path",
-    )?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(exe)
-        .map_err(|_| "provider_unavailable")?;
-    let mut digest = Sha512::new();
-    io::copy(&mut file, &mut digest).map_err(|_| "provider_read")?;
-    require(
-        format!("{:x}", digest.finalize()) == profile.agy_sha512,
-        "provider_changed",
-    )?;
+    let _agy = verify_agy_pin(exe, &profile.agy_sha512)?;
     let run = crate::workflow::generate_run_id("dev").map_err(|_| "run_id")?;
     let work = root.join(run.as_str());
-    check_context(&home, &root)?;
+    check_context_for_mode(&home, &root, ContextMode::Proposal)?;
     fs::create_dir(&work).map_err(|_| "worker_directory")?;
     let client = Client {
         exe,
@@ -664,7 +798,7 @@ fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>
         env_profile: EnvProfile::Minimal,
     };
     let result = (|| {
-        client.preflight(&profile.account_sha256)?;
+        client.preflight(profile.expected_agy_version())?;
         let Some(prompt) = prompt else {
             return Ok(None);
         };
@@ -694,12 +828,249 @@ pub fn doctor() -> Check<()> {
     launch(Path::new("."), None).map(|_| ())
 }
 
+fn hash_file_sha512_readonly(path: &Path) -> Option<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return None;
+    }
+    let mut hasher = Sha512::new();
+    io::copy(&mut file, &mut hasher).ok()?;
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn hash_file_sha256_readonly(path: &Path) -> Option<String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).ok()?;
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Inspects candidate executable paths and computes SHA-512/SHA-256 digests strictly by reading
+/// file bytes without executing any unknown programs, without writing `live.json`, and without
+/// querying accounts, logins, usage, quota, or available models.
+pub fn inspect_profile_candidates(
+    search_dirs: &[PathBuf],
+    existing_profile_bytes: Option<&[u8]>,
+) -> Value {
+    let existing = existing_profile_bytes.and_then(|b| parse_profile_bytes(b).ok());
+
+    let mut seen_agy: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut seen_codex: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut seen_git: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut agy_candidates: Vec<Value> = Vec::new();
+    let mut codex_candidates: Vec<Value> = Vec::new();
+    let mut git_candidates: Vec<Value> = Vec::new();
+
+    for dir in search_dirs {
+        let Some(_) = normalize_drive_path_components(dir) else {
+            continue;
+        };
+        if !is_clean_trusted_path(dir) {
+            continue;
+        }
+        let agy_path = dir.join("agy.exe");
+        if is_clean_trusted_path(&agy_path)
+            && let Some(norm) = normalize_drive_path_components(&agy_path)
+            && seen_agy.insert(norm)
+            && let Some(sha512) = hash_file_sha512_readonly(&agy_path)
+        {
+            let path_str = agy_path.to_string_lossy().into_owned();
+            let matches_existing_pin = existing
+                .as_ref()
+                .is_some_and(|p| p.agy.eq_ignore_ascii_case(&path_str) && p.agy_sha512 == sha512);
+            let version = if matches_existing_pin {
+                existing
+                    .as_ref()
+                    .map(|p| p.expected_agy_version().to_string())
+            } else {
+                None
+            };
+            agy_candidates.push(json!({
+                "path": path_str,
+                "sha512": sha512,
+                "version": version,
+                "matches_existing_pin": matches_existing_pin,
+                "version_confirmation_required": !matches_existing_pin,
+            }));
+        }
+
+        let codex_path = dir.join("codex.exe");
+        if is_clean_trusted_path(&codex_path)
+            && let Some(norm) = normalize_drive_path_components(&codex_path)
+            && seen_codex.insert(norm)
+            && let Some(sha256) = hash_file_sha256_readonly(&codex_path)
+        {
+            let path_str = codex_path.to_string_lossy().into_owned();
+            let matches_existing_pin = existing.as_ref().is_some_and(|p| {
+                p.codex.eq_ignore_ascii_case(&path_str) && p.codex_sha256 == sha256
+            });
+            codex_candidates.push(json!({
+                "path": path_str,
+                "sha256": sha256,
+                "matches_existing_pin": matches_existing_pin,
+            }));
+        }
+
+        let git_path = dir.join("git.exe");
+        if is_clean_trusted_path(&git_path)
+            && let Some(norm) = normalize_drive_path_components(&git_path)
+            && seen_git.insert(norm)
+            && let Some(sha256) = hash_file_sha256_readonly(&git_path)
+        {
+            let path_str = git_path.to_string_lossy().into_owned();
+            let matches_existing_pin = existing.as_ref().is_some_and(|p| {
+                p.git
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&path_str))
+                    && p.git_sha256.as_deref() == Some(sha256.as_str())
+            });
+            git_candidates.push(json!({
+                "path": path_str,
+                "sha256": sha256,
+                "matches_existing_pin": matches_existing_pin,
+            }));
+        }
+    }
+
+    let template_agy = agy_candidates
+        .first()
+        .and_then(|v| v["path"].as_str())
+        .unwrap_or("<absolute path to agy.exe>");
+    let template_agy_sha512 = agy_candidates
+        .first()
+        .and_then(|v| v["sha512"].as_str())
+        .unwrap_or("<128 lowercase hex digits>");
+    let template_agy_version = agy_candidates
+        .first()
+        .and_then(|v| v["version"].as_str())
+        .unwrap_or("<confirm manually via agy --version after verifying installer/signature>");
+    let template_codex = codex_candidates
+        .first()
+        .and_then(|v| v["path"].as_str())
+        .unwrap_or("<absolute path to codex.exe>");
+    let template_codex_sha256 = codex_candidates
+        .first()
+        .and_then(|v| v["sha256"].as_str())
+        .unwrap_or("<64 lowercase hex digits>");
+
+    json!({
+        "ok": true,
+        "action": "doctor",
+        "mode": "print_profile",
+        "saved": false,
+        "trusted": false,
+        "executed_unknown_programs": false,
+        "profile_path_hint": r"%USERPROFILE%\.pairtern-live\live.json",
+        "candidates": {
+            "agy": agy_candidates,
+            "codex": codex_candidates,
+            "git": git_candidates,
+        },
+        "profile_template": {
+            "agy": template_agy,
+            "agy_sha512": template_agy_sha512,
+            "agy_version": template_agy_version,
+            "codex": template_codex,
+            "codex_sha256": template_codex_sha256,
+        },
+        "delivery_outcome": "unknown",
+        "notification_status": "unknown",
+        "review_status": "unknown",
+        "ack_status": "unknown",
+    })
+}
+
+/// Produces candidate paths and executable hashes/version for `pairtern handoff doctor --print-profile`
+/// without trusting, saving, or executing unknown programs and without querying accounts/quota/models.
+pub fn print_profile() -> Check<Value> {
+    let process_cwd = env::current_dir().ok();
+    let proc_norm = process_cwd
+        .as_deref()
+        .and_then(normalize_drive_path_components);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(home) = env::var("USERPROFILE") {
+        let home_path = PathBuf::from(&home);
+        let existing_path = home_path.join(".pairtern-live").join("live.json");
+        let existing_bytes = if is_clean_trusted_path(&existing_path)
+            && fs::metadata(&existing_path)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_PROFILE_BYTES)
+        {
+            fs::read(&existing_path).ok()
+        } else {
+            None
+        };
+        if let Some(ref bytes) = existing_bytes
+            && let Ok(parsed) = parse_profile_bytes(bytes)
+        {
+            for raw in [
+                Some(parsed.agy.as_str()),
+                Some(parsed.codex.as_str()),
+                parsed.git.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(parent) = Path::new(raw).parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+        if let Ok(local_app) = env::var("LOCALAPPDATA") {
+            let la = PathBuf::from(local_app);
+            dirs.push(la.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(la.join("Programs").join("Codex"));
+        }
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = env::var(key) {
+                let p = PathBuf::from(pf);
+                dirs.push(p.join("Git").join("cmd"));
+                dirs.push(p.join("Git").join("mingw64").join("bin"));
+            }
+        }
+        if let Some(raw_path) = env::var_os("PATH") {
+            for entry in env::split_paths(&raw_path) {
+                let Some(norm) = normalize_drive_path_components(&entry) else {
+                    continue;
+                };
+                if let Some(ref pn) = proc_norm
+                    && norm == *pn
+                {
+                    continue;
+                }
+                dirs.push(entry);
+            }
+        }
+        return Ok(inspect_profile_candidates(&dirs, existing_bytes.as_deref()));
+    }
+
+    Err("environment_missing")
+}
+
+pub(super) struct LiveProfileContext<'a> {
+    pub agy_exe: &'a Path,
+    pub agy_sha512: &'a str,
+    pub git_pin: Option<(&'a Path, &'a str)>,
+}
+
 pub(super) fn run_with_live_profile<T>(
     extra_context_dir: Option<&Path>,
     run: &crate::RunId,
     action: impl FnOnce(
-        &Path,
-        &str,
+        LiveProfileContext<'_>,
         Box<
             dyn FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation
                 + '_,
@@ -707,30 +1078,8 @@ pub(super) fn run_with_live_profile<T>(
     ) -> Check<T>,
 ) -> Check<T> {
     let home = PathBuf::from(variable("USERPROFILE")?);
-    let root = home.join(".pairtern-live");
-    let path = root.join("live.json");
-    require(
-        trusted_path(&path) && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 8192),
-        "profile_missing",
-    )?;
-    let profile: Profile = serde_json::from_slice(&fs::read(path).map_err(|_| "profile")?)
-        .map_err(|_| "profile_invalid")?;
-    let keys = [
-        "SYSTEMROOT",
-        "WINDIR",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TEMP",
-        "TMP",
-        "USERNAME",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "PROGRAMDATA",
-        "COMSPEC",
-        "PROCESSOR_ARCHITECTURE",
-    ];
-    let vars: Vec<_> = keys
+    let (root, profile) = load_profile_from_home(&home)?;
+    let vars: Vec<_> = BASE_ENV_KEYS
         .iter()
         .filter_map(|k| env::var(k).ok().map(|v| (*k, v)))
         .collect();
@@ -747,9 +1096,9 @@ pub(super) fn run_with_live_profile<T>(
     let _host = policy.verify().ok_or("host_changed")?;
     let exe = Path::new(&profile.agy);
     let _agy = verify_agy_pin(exe, &profile.agy_sha512)?;
-    check_context(&home, &root)?;
+    check_context_for_mode(&home, &root, ContextMode::Proposal)?;
     if let Some(dir) = extra_context_dir {
-        check_context(&home, dir)?;
+        check_context_for_mode(&home, dir, ContextMode::Worktree)?;
     }
     let preflight_dir = root.join(run.as_str());
     fs::create_dir(&preflight_dir).map_err(|_| "worker_directory")?;
@@ -760,13 +1109,17 @@ pub(super) fn run_with_live_profile<T>(
             settings: settings(),
             env_profile: EnvProfile::Minimal,
         };
-        client.preflight(&profile.account_sha256)
+        client.preflight(profile.expected_agy_version())
     };
     let _ = fs::remove_dir(&preflight_dir);
     preflight_result?;
+    let ctx = LiveProfileContext {
+        agy_exe: exe,
+        agy_sha512: &profile.agy_sha512,
+        git_pin: profile.git_pin(),
+    };
     action(
-        exe,
-        &profile.agy_sha512,
+        ctx,
         Box::new(move |request| NativeTransport(policy).send(request)),
     )
 }
@@ -779,13 +1132,7 @@ pub(super) fn is_clean_trusted_path(path: &Path) -> bool {
 }
 
 fn verify_agy_pin(exe: &Path, expected_sha512: &str) -> Check<File> {
-    require(
-        expected_sha512.len() == 128
-            && expected_sha512
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid_pin",
-    )?;
+    require(is_lower_hex(expected_sha512, 128), "invalid_pin")?;
     require(
         is_clean_trusted_path(exe) && exe.file_name().and_then(|n| n.to_str()) == Some("agy.exe"),
         "provider_path",
@@ -842,8 +1189,19 @@ fn map_stream_error(err: ExecutionError) -> &'static str {
         | ExecutionError::InvalidResultPayload { .. }
         | ExecutionError::NonSuccessResultStatus { .. }
         | ExecutionError::InvalidFinishedReason { .. } => "result_invalid",
+        ExecutionError::ConflictingControlRequest { .. } => "control_request_rejected",
         _ => "stream_invalid",
     }
+}
+
+pub(super) struct CapturedAgyOutput {
+    pub ndjson: String,
+    pub stderr_bytes: u64,
+}
+
+pub(super) struct CaptureFailure {
+    pub code: &'static str,
+    pub validated_session: Option<String>,
 }
 
 /// Opt-in, low-level one-turn AGY worktree capture for a trusted Windows host.
@@ -851,7 +1209,7 @@ fn map_stream_error(err: ExecutionError) -> &'static str {
 /// The caller supplies an already-approved absolute pinned `agy.exe` path, lowercase
 /// SHA-512 digest, approved existing absolute worktree `cwd`, one bounded nonblank prompt,
 /// and a timeout in `1..=2700` seconds. Returns the exact captured NDJSON stream only when
-/// the child exits cleanly with no stderr anomalies and passes strict H3 stream validation.
+/// the child exits cleanly within bounds and passes strict H3 stream validation.
 ///
 /// Cleanup limitation: on failure or timeout, only the direct `agy.exe` child process is
 /// terminated and reaped (no Windows Job Object for detached descendants).
@@ -862,23 +1220,42 @@ pub fn capture_agy(
     prompt: &str,
     timeout_secs: u64,
 ) -> Result<String, &'static str> {
+    capture_agy_with_meta(exe, sha512, cwd, prompt, timeout_secs)
+        .map(|out| out.ndjson)
+        .map_err(|err| err.code)
+}
+
+pub(super) fn capture_agy_with_meta(
+    exe: &Path,
+    sha512: &str,
+    cwd: &Path,
+    prompt: &str,
+    timeout_secs: u64,
+) -> Result<CapturedAgyOutput, CaptureFailure> {
+    let fail = |code: &'static str| CaptureFailure {
+        code,
+        validated_session: None,
+    };
     require(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
-    )?;
+    )
+    .map_err(fail)?;
     require(
         (MIN_CAPTURE_TIMEOUT_SECS..=MAX_CAPTURE_TIMEOUT_SECS).contains(&timeout_secs),
         "invalid_timeout",
-    )?;
+    )
+    .map_err(fail)?;
     require(
         is_clean_trusted_path(cwd) && fs::symlink_metadata(cwd).is_ok_and(|m| m.is_dir()),
         "workspace_path",
-    )?;
-    let cwd_str = cwd.to_str().ok_or("workspace_path")?;
-    let _pin = verify_agy_pin(exe, sha512)?;
+    )
+    .map_err(fail)?;
+    let cwd_str = cwd.to_str().ok_or_else(|| fail("workspace_path"))?;
+    let _pin = verify_agy_pin(exe, sha512).map_err(fail)?;
 
     let mut input = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
-        .map_err(|_| "prompt")?;
+        .map_err(|_| fail("prompt"))?;
     input.push(b'\n');
 
     let client = Client {
@@ -887,28 +1264,24 @@ pub fn capture_agy(
         settings: worktree_settings(),
         env_profile: EnvProfile::WorktreeDev,
     };
-    let captured = client.call(
-        &[
-            "--no-server",
-            "--sandbox",
-            "--disable-slash-commands",
-            "--settings",
-            &client.settings,
-            "--model",
-            MODEL,
-            "--print-timeout",
-            "0",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-        ],
-        Some(input),
-        timeout_secs,
-    )?;
+    let args = worktree_invocation_args(&client.settings);
+    let captured = client
+        .call_with_meta(&args, Some(input), timeout_secs)
+        .map_err(fail)?;
 
-    validate_captured_stream(&captured, None, MODEL, cwd_str).map_err(map_stream_error)?;
-    Ok(captured)
+    if let Err(err) = validate_captured_stream(&captured.stdout, None, MODEL, cwd_str) {
+        let validated_session = extract_validated_init_session(&captured.stdout, MODEL, cwd_str)
+            .map(|s| s.as_str().to_string());
+        return Err(CaptureFailure {
+            code: map_stream_error(err),
+            validated_session,
+        });
+    }
+
+    Ok(CapturedAgyOutput {
+        ndjson: captured.stdout,
+        stderr_bytes: captured.stderr_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -982,19 +1355,141 @@ mod stream_tests {
         let stream = format!("{}\n{}\n{}", init_line(), step, result_line("a"));
         assert!(parse(&stream, Path::new("work")).is_err());
     }
+
+    #[test]
+    fn strict_proposal_rejects_p0b_controls_and_preserves_usage_metadata_and_harmless_prose() {
+        // Exact P0-B counterexample inside result.
+        let both = format!(
+            "{}\n{}",
+            init_line(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "a",
+                    "status": "SUCCESS",
+                    "response": "fixture",
+                    "payment": { "confirmation_required": true },
+                    "approval_request": true
+                }
+            })
+        );
+        assert_eq!(
+            parse(&both, Path::new("work")),
+            Err("control_request_rejected")
+        );
+
+        // Each field separately, aliases, nested metadata, and explicit erroneous controls.
+        for bad_res in [
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "payment": {"confirmation_required": true}}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "approval_request": true}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "approval_request": false}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "payment": null}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "metadata": {"paymentRequired": true}}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "items": [{"confirmationRequired": true}]}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "useG1Credits": true}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "retry": true}),
+            json!({"conversation_id": "a", "status": "SUCCESS", "response": "ok", "paid_fallback": true}),
+        ] {
+            let stream = format!(
+                "{}\n{}",
+                init_line(),
+                json!({"event": "result", "result": bad_res})
+            );
+            assert_eq!(
+                parse(&stream, Path::new("work")),
+                Err("control_request_rejected"),
+                "strict proposal must reject {bad_res}"
+            );
+        }
+
+        // Duplicate JSON keys rejected.
+        let dup = format!(
+            "{}\n{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"a\",\"status\":\"FAILED\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}",
+            init_line()
+        );
+        assert_eq!(parse(&dup, Path::new("work")), Err("stream_invalid"));
+
+        // Ambiguous event or metadata-only stream never produces Ok.
+        let ambig = format!(
+            "{}\n{{\"event\":\"approval_request\",\"conversation_id\":\"a\"}}\n{}",
+            init_line(),
+            result_line("a")
+        );
+        assert_eq!(parse(&ambig, Path::new("work")), Err("unexpected_event"));
+        let meta_only = format!(
+            "{}\n{{\"event\":\"metadata\",\"conversation_id\":\"a\",\"metadata\":{{\"latency_ms\":5}}}}",
+            init_line()
+        );
+        assert_eq!(parse(&meta_only, Path::new("work")), Err("missing_result"));
+
+        // Normal usage, benign metadata, and harmless billing prose remain valid.
+        let valid = format!(
+            "{}\n{}\n{}",
+            init_line(),
+            json!({"event": "metadata", "conversation_id": "a", "metadata": {"client_version": "1.7.0"}}),
+            json!({
+                "event": "result",
+                "conversation_id": "a",
+                "result": {
+                    "conversation_id": "a",
+                    "status": "SUCCESS",
+                    "response": "Fixed billing prose; no payment or approval_request needed. 0 errors.",
+                    "finished_reason": "stop",
+                    "usage": { "total_tokens": 55, "input_tokens": 40, "output_tokens": 15 },
+                    "metadata": { "latency_ms": 11 }
+                }
+            })
+        );
+        let prop = parse(&valid, Path::new("work")).expect("benign strict proposal must pass");
+        assert_eq!(prop.total_tokens, Some(55));
+        assert!(prop.text.contains("billing"));
+    }
 }
 
 #[cfg(test)]
 mod policy_tests {
     use super::*;
     #[test]
-    fn subscription_needs_both_limits() {
-        let status = |second: &str, remaining: f64| json!({"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.5},{"id":second,"remaining_fraction":remaining}]}]}}});
-        assert!(quota(&status("gemini-weekly", 0.1)).is_ok());
-        assert!(quota(&status("gemini-weekly", 0.09)).is_err());
-        assert!(quota(&status("gemini-5h", 0.8)).is_err());
-        assert!(quota(&Value::Null).is_err());
+    fn bootstrap_profile_has_no_account_dependency() {
+        let base = r#"{"agy":"a","agy_sha512":"b","codex":"c","codex_sha256":"d""#;
+        for tail in [
+            "}",
+            r#","account_sha256":"obsolete"}"#,
+            r#","agy_version":"1.7.0"}"#,
+            r#","agy_version":"1.7.0","account_sha256":"obsolete"}"#,
+        ] {
+            let parsed = parse_profile_bytes(format!("{base}{tail}").as_bytes());
+            assert!(parsed.is_ok(), "tail={tail}");
+        }
+        assert_eq!(
+            validate_profile_json(format!("{base}}}").as_bytes()).unwrap(),
+            DEFAULT_VERIFIED_AGY_VERSION
+        );
+        assert_eq!(
+            validate_profile_json(format!(r#"{base},"agy_version":"1.7.2"}}"#).as_bytes()).unwrap(),
+            "1.7.2"
+        );
+        for tail in [
+            r#","account_sha256":null,"account_sha256":null}"#,
+            r#","account_sha256":{"x":1,"x":2}}"#,
+            r#","pay":true}"#,
+            r#","agy_version":""}"#,
+            r#","agy_version":"1.7.0\n"}"#,
+            r#","git":"C:\\Git\\git.exe"}"#,
+        ] {
+            assert!(
+                parse_profile_bytes(format!("{base}{tail}").as_bytes()).is_err(),
+                "should reject tail={tail}"
+            );
+        }
+        for raw in [settings(), worktree_settings()] {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["useG1Credits"], false);
+            assert_eq!(v["modelProvider"], "");
+            assert_eq!(v["enableTerminalSandbox"], true);
+        }
     }
+
     #[test]
     fn live_profile_restricts_tools_and_credits() {
         let v: Value = serde_json::from_str(&settings()).unwrap();
@@ -1018,6 +1513,21 @@ mod policy_tests {
                     .contains(&json!(format!("{tool}(*)")))
             );
         }
+    }
+
+    #[test]
+    fn worktree_stderr_allows_benign_text_while_minimal_retains_keyword_guard() {
+        let noisy = b"INFO telemetry: transient error retry suppressed; fallback unused\n";
+        assert_eq!(evaluate_stderr_policy(true, noisy), Ok(noisy.len() as u64));
+        assert_eq!(evaluate_stderr_policy(true, b"0 errors\n"), Ok(9));
+        assert_eq!(
+            evaluate_stderr_policy(false, noisy),
+            Err("provider_warning")
+        );
+        assert_eq!(
+            evaluate_stderr_policy(true, &[0xff, 0xfe]),
+            Err("provider_encoding")
+        );
     }
 
     #[test]

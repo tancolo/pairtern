@@ -63,7 +63,12 @@ impl TrustedLaunchPolicy<'_> {
 mod live;
 #[path = "worktree.rs"]
 pub mod worktree;
-pub use live::{capture_agy, develop, doctor};
+pub use live::{
+    ContextMode, DEFAULT_VERIFIED_AGY_VERSION, MODEL, capture_agy, check_context_for_mode, develop,
+    doctor, inspect_profile_candidates, preflight_cli_args, print_profile,
+    proposal_invocation_args, proposal_settings_json, validate_profile_json,
+    worktree_invocation_args, worktree_settings_json,
+};
 pub use worktree::run_worktree;
 struct NativeTransport<'a>(TrustedLaunchPolicy<'a>);
 

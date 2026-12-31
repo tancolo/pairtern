@@ -9,6 +9,7 @@ pub mod host;
 #[cfg(windows)]
 pub mod native;
 pub mod notification;
+pub mod observation;
 pub mod protocol;
 pub mod query;
 pub mod simulation;

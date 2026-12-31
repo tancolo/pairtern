@@ -1753,3 +1753,456 @@ fn capture_agy_rejects_invalid_inputs_and_unpinned_paths_without_spawning() {
     let _ = fs::remove_file(&wrong_name);
     let _ = fs::remove_dir(&root);
 }
+
+#[test]
+fn assess_allows_and_counts_benign_metadata_events_and_envelope_fields() {
+    use pairtern::execution::CapturedTurn;
+
+    let lines = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": WORKER_SESSION,
+            "timestamp": "2026-12-30T10:00:00Z",
+            "seq": 1,
+            "trace_id": "trace-001",
+            "init": {
+                "model": TEST_MODEL,
+                "cwd": TEST_CWD,
+                "permission_mode": "request-review"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "metadata",
+            "conversation_id": WORKER_SESSION,
+            "timestamp": "2026-12-30T10:00:01Z",
+            "metadata": {
+                "client_version": "1.7.0",
+                "latency_ms": 12
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "heartbeat",
+            "conversation_id": WORKER_SESSION,
+            "seq": 2
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "usage",
+            "conversation_id": WORKER_SESSION,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "conversation_id": WORKER_SESSION,
+            "client_version": "1.7.0",
+            "result": {
+                "conversation_id": WORKER_SESSION,
+                "status": "SUCCESS",
+                "response": "Completed cleanly."
+            }
+        })
+        .to_string(),
+    ];
+    let ndjson = format!("{}\n", lines.join("\n"));
+
+    let turn = CapturedTurn::parse(TEST_MODEL, TEST_CWD, &ndjson)
+        .expect("benign metadata events and fields must be accepted");
+    assert_eq!(turn.metadata().benign_metadata_events, 3);
+    assert_eq!(turn.metadata().benign_metadata_fields, 4);
+    assert_eq!(
+        turn.assess(
+            "task-m38b",
+            "origin-thread-1",
+            &["src/execution.rs"],
+            &["src/execution.rs"],
+            &["test"],
+            &[("test", 0)],
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn assess_rejects_ambiguous_controls_and_mismatched_session_in_metadata() {
+    use pairtern::execution::CapturedTurn;
+
+    // Ambiguous control events are rejected.
+    for bad_event in [
+        r#"{"event":"approval_request","conversation_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"event":"permission_prompt","conversation_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"event":"billing","conversation_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"event":"fallback","conversation_id":"11111111-2222-3333-4444-555555555555"}"#,
+    ] {
+        let stream = format!(
+            "{}\n{bad_event}\n{}\n",
+            init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD),
+            result_line(WORKER_SESSION, "SUCCESS", "ok")
+        );
+        assert_eq!(
+            CapturedTurn::parse(TEST_MODEL, TEST_CWD, &stream),
+            Err(ExecutionError::UnknownEnvelope { line: 2 })
+        );
+    }
+
+    // Benign metadata event carrying ambiguous control keys or structured errors is rejected.
+    for bad_meta in [
+        r#"{"event":"metadata","conversation_id":"11111111-2222-3333-4444-555555555555","metadata":{"approval":true}}"#,
+        r#"{"event":"metadata","conversation_id":"11111111-2222-3333-4444-555555555555","metadata":{"bypass_sandbox":true}}"#,
+        r#"{"event":"metadata","conversation_id":"11111111-2222-3333-4444-555555555555","metadata":{"useG1Credits":true}}"#,
+        r#"{"event":"metadata","conversation_id":"11111111-2222-3333-4444-555555555555","control":"override"}"#,
+    ] {
+        let stream = format!(
+            "{}\n{bad_meta}\n{}\n",
+            init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD),
+            result_line(WORKER_SESSION, "SUCCESS", "ok")
+        );
+        assert_eq!(
+            CapturedTurn::parse(TEST_MODEL, TEST_CWD, &stream),
+            Err(ExecutionError::UnknownEnvelopeField { line: 2 })
+        );
+    }
+
+    // Benign metadata carrying structured error rejects as StreamErrorEvent.
+    let err_meta = format!(
+        "{}\n{{\"event\":\"metadata\",\"conversation_id\":\"{WORKER_SESSION}\",\"metadata\":{{\"error\":\"quota_exceeded\"}}}}\n{}\n",
+        init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD),
+        result_line(WORKER_SESSION, "SUCCESS", "ok")
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &err_meta),
+        Err(ExecutionError::StreamErrorEvent { line: 2 })
+    );
+
+    // Metadata with wrong session UUID rejects as SessionMismatch.
+    let wrong_session_meta = format!(
+        "{}\n{{\"event\":\"heartbeat\",\"conversation_id\":\"{OTHER_SESSION}\"}}\n{}\n",
+        init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD),
+        result_line(WORKER_SESSION, "SUCCESS", "ok")
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &wrong_session_meta),
+        Err(ExecutionError::SessionMismatch { line: 2 })
+    );
+
+    // Metadata before init is rejected with MissingInit.
+    let pre_init_meta = format!(
+        "{{\"event\":\"heartbeat\"}}\n{}\n{}\n",
+        init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD),
+        result_line(WORKER_SESSION, "SUCCESS", "ok")
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &pre_init_meta),
+        Err(ExecutionError::MissingInit)
+    );
+}
+
+#[test]
+fn p0b_rejects_conflicting_control_and_payment_requests_while_allowing_benign_usage_and_text() {
+    use pairtern::execution::CapturedTurn;
+
+    let canary = "SENSITIVE_PAYMENT_CANARY_99182";
+    let init = init_line(WORKER_SESSION, TEST_MODEL, TEST_CWD);
+
+    // 1. Exact P0-B counterexample: both payment:{confirmation_required:true} and approval_request:true inside result.
+    let counterexample = format!(
+        "{init}\n{}\n",
+        serde_json::json!({
+            "event": "result",
+            "conversation_id": WORKER_SESSION,
+            "result": {
+                "conversation_id": WORKER_SESSION,
+                "status": "SUCCESS",
+                "response": "fixture ok",
+                "payment": { "confirmation_required": true, "note": canary },
+                "approval_request": true
+            }
+        })
+    );
+    let err = CapturedTurn::parse(TEST_MODEL, TEST_CWD, &counterexample)
+        .expect_err("P0-B counterexample inside result must be rejected before accepting success");
+    assert_eq!(err, ExecutionError::ConflictingControlRequest { line: 2 });
+    assert!(!err.to_string().contains(canary));
+    assert!(!format!("{err:?}").contains(canary));
+
+    // 2. Each control/payment field separately, aliases, nested objects/arrays (including metadata),
+    //    and explicit erroneous controls inside result must all be rejected.
+    let conflicting_results = [
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "payment": { "confirmation_required": true }
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "approval_request": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "approvalRequest": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "payment-required": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "confirmationRequired": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "useG1Credits": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "billing": { "upgrade_required": true }
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "metadata": { "payment": { "confirmation_required": true } }
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "metadata": { "nested": { "approvalRequest": true } }
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "details": [{ "confirmation_required": true }]
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "retry": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "paid_fallback": "other-model"
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "account_switch": true
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "overage": true
+        }),
+        // Explicit erroneous controls (false/null/empty control keys are still rejected).
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "approval_request": false
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "payment": null
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "payment": { "confirmation_required": false }
+        }),
+        serde_json::json!({
+            "conversation_id": WORKER_SESSION,
+            "status": "SUCCESS",
+            "response": "ok",
+            "control": "noop"
+        }),
+    ];
+    for bad_res in conflicting_results {
+        let stream = format!(
+            "{init}\n{}\n",
+            serde_json::json!({
+                "event": "result",
+                "conversation_id": WORKER_SESSION,
+                "result": bad_res
+            })
+        );
+        assert_eq!(
+            CapturedTurn::parse(TEST_MODEL, TEST_CWD, &stream),
+            Err(ExecutionError::ConflictingControlRequest { line: 2 }),
+            "must reject conflicting result payload: {bad_res}"
+        );
+    }
+
+    // 3. Conflicting structured error/status nested inside result.metadata is rejected.
+    for bad_meta_status in [
+        "payment_required",
+        "approval_required",
+        "confirmation_required",
+    ] {
+        let stream = format!(
+            "{init}\n{}\n",
+            serde_json::json!({
+                "event": "result",
+                "conversation_id": WORKER_SESSION,
+                "result": {
+                    "conversation_id": WORKER_SESSION,
+                    "status": "SUCCESS",
+                    "response": "ok",
+                    "metadata": { "status": bad_meta_status }
+                }
+            })
+        );
+        assert_eq!(
+            CapturedTurn::parse(TEST_MODEL, TEST_CWD, &stream),
+            Err(ExecutionError::NonSuccessResultStatus { line: 2 })
+        );
+    }
+
+    // 4. Conflicting controls inside init and step_update are also rejected.
+    let bad_init = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": WORKER_SESSION,
+            "init": {
+                "model": TEST_MODEL,
+                "cwd": TEST_CWD,
+                "permission_mode": "request-review",
+                "payment": { "confirmation_required": true }
+            }
+        }),
+        result_line(WORKER_SESSION, "SUCCESS", "ok")
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &bad_init),
+        Err(ExecutionError::ConflictingControlRequest { line: 1 })
+    );
+
+    let bad_step = format!(
+        "{init}\n{}\n{}\n",
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": WORKER_SESSION,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "approval_request": true
+            }
+        }),
+        result_line(WORKER_SESSION, "SUCCESS", "ok")
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &bad_step),
+        Err(ExecutionError::ConflictingControlRequest { line: 2 })
+    );
+
+    // 5. Benign metadata-only stream (no terminal result) never yields positive status.
+    let metadata_only = format!(
+        "{init}\n{}\n",
+        serde_json::json!({
+            "event": "metadata",
+            "conversation_id": WORKER_SESSION,
+            "metadata": { "latency_ms": 10 }
+        })
+    );
+    assert_eq!(
+        CapturedTurn::parse(TEST_MODEL, TEST_CWD, &metadata_only),
+        Err(ExecutionError::MissingResult)
+    );
+
+    // 6. Normal token usage, benign metadata, and harmless response/output prose mentioning
+    //    billing, payment, approval, or 0 errors remain valid (never parsed as controls).
+    let valid_stream = [
+        init,
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": WORKER_SESSION,
+                "step_index": 1,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": { "CommandLine": "cargo test" }
+                }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": WORKER_SESSION,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "output": "billing docs check: 0 errors, approval_request mention in comment"
+                }
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "metadata",
+            "conversation_id": WORKER_SESSION,
+            "metadata": { "client_version": "1.7.0", "latency_ms": 15 }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "conversation_id": WORKER_SESSION,
+            "client_version": "1.7.0",
+            "result": {
+                "conversation_id": WORKER_SESSION,
+                "status": "SUCCESS",
+                "response": "Updated billing documentation and payment comment; confirmation_required is only prose. 0 errors.",
+                "finished_reason": "stop",
+                "usage": {
+                    "total_tokens": 250,
+                    "input_tokens": 180,
+                    "output_tokens": 70,
+                    "cached_tokens": 20
+                },
+                "metadata": {
+                    "latency_ms": 42,
+                    "client_version": "1.7.0"
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let turn = CapturedTurn::parse(TEST_MODEL, TEST_CWD, &valid_stream)
+        .expect("normal usage, benign metadata, and harmless billing prose must remain valid");
+    assert_eq!(turn.metadata().benign_metadata_events, 1);
+    assert_eq!(turn.metadata().benign_metadata_fields, 1);
+}
