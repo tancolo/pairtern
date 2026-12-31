@@ -485,6 +485,16 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
             let result = worker(prompt);
             crate::development::artifact(&run, &message_id, prompt, result, clock.next_timestamp()?)
         }
+        crate::development::Job::LiveDetailed { prompt, worker } => {
+            let result = worker(prompt);
+            crate::development::artifact_detailed(
+                &run,
+                &message_id,
+                prompt,
+                result,
+                clock.next_timestamp()?,
+            )
+        }
         crate::development::Job::Simulation(scenario) => execute_simulated_task(
             scenario,
             &run.run_id,
