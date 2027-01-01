@@ -41,8 +41,8 @@ try {
     $out = Join-Path $dir 'assets'
     $unpacked = Join-Path $dir 'unpacked smoke'
     New-Item -ItemType Directory -Path "$stage/docs", $out | Out-Null
-    $include = @('ptern.cmd', 'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'rust-toolchain.toml')
-    foreach ($guide in 'development','handoff','live','protocol','simulation','release') {
+    $include = @('ptern.cmd', 'Open-Monitor.example.cmd', 'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'rust-toolchain.toml')
+    foreach ($guide in 'development','handoff','live','monitor','protocol','simulation','release') {
         $include += @("docs/$guide.md", "docs/$guide.zh-CN.md")
     }
     $include += @('LICENSE', 'THIRD-PARTY-NOTICES.txt')
@@ -62,8 +62,11 @@ try {
             throw "ZIP file mismatch: $rel"
         }
     }
+    & "$PSScriptRoot/check-windows-dependencies.ps1" -Executable "$unpacked/pairtern.exe"
     Push-Location $unpacked
     try {
+        $helpText = & .\pairtern.exe --help
+        if ($LASTEXITCODE -or !$helpText) { throw 'Packaged CLI help failed' }
         & .\ptern.cmd --help | Out-Null
         if ($LASTEXITCODE) { throw 'ptern.cmd failed' }
         $report = & .\pairtern.exe simulate flawed

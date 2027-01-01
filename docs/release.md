@@ -7,7 +7,11 @@ From the repository root in PowerShell 7.2+ on Windows x64, install rustup, MSVC
 ./scripts/ci.ps1 -Package
 ~~~
 
-The second command repeats the full suite, then builds a ZIP, checks every extracted file, tests ptern.cmd and runs the offline flawed simulation in a separate directory. Find the printed target/package-*/assets directory. For an already prepared offline source, append -OfflineConfig .local/offline.toml. Never commit local configuration.
+Both commands build the x64 MSVC Release target with static CRT and use MSVC dumpbin to check ordinary and delay-loaded imports. Debug keeps its default linkage. Review new DLLs before changing the allowlist in scripts/check-windows-dependencies.ps1.
+
+The second command repeats the full suite, then builds a ZIP, checks every extracted file, repeats the import check, tests both help commands and runs the offline flawed simulation in a separate directory. Find the printed target/package-*/assets directory. For an already prepared offline source, append -OfflineConfig .local/offline.toml. Never commit local configuration.
+
+Before release, verify the ZIP checksum and extract it in a fresh Windows Sandbox without installing the VC++ runtime. Follow the README quick start from a writable directory. Check for visible help and exit code 0 before running the simulation.
 
 On GitHub, CI runs on pushes to main, pull requests targeting main and manual runs. Newer runs for the same branch or pull request cancel superseded CI jobs. A failed direct push check does not undo a push. Required checks and a pull request policy are separate repository settings.
 
