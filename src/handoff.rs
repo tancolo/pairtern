@@ -629,7 +629,8 @@ fn start_monitor_session_nonblocking(
         monitor.allowed.as_deref(),
         monitor.timeout_secs,
         run.created_at.clone(),
-    );
+    )
+    .with_task_metadata(monitor.task_code, monitor.task_title);
     if monitor.session_config.is_some() || monitor.session_hooks.is_some() {
         let mut cfg = monitor.session_config.unwrap_or_default();
         if cfg.line_parser.is_none() {

@@ -276,6 +276,8 @@ fn b1_fixed_invocations_and_settings_never_query_accounts_or_allow_spending_or_a
         prompt: "Add a helper".to_string(),
         allowed: vec!["src/lib.rs".to_string()],
         timeout_secs: 90,
+        task_code: None,
+        task_title: None,
     };
     let worker_prompt = build_worker_prompt(r"D:\wt\linked", &req).unwrap();
     assert!(worker_prompt.contains("never query or modify accounts"));

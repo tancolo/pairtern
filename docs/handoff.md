@@ -15,7 +15,7 @@ All handoff CLI operations resolve `.pairtern/` under the current working direct
 ### Subcommands
 
 - `ptern handoff doctor [--print-profile]`: checks pinned executables, context isolation, and confirmed AGY CLI version without querying login, account, usage, quota, or available models. With `--print-profile`, outputs candidate paths and SHA-512/SHA-256 hashes (plus version only when matching an existing pin) without auto-trusting, saving `live.json`, or executing unknown programs.
-- `ptern handoff worktree`: runs one bounded Gemini turn in a clean exclusive real linked Git worktree verified via fixed read-only Git (`--no-optional-locks`, `core.fsmonitor=false`) and independent bounded snapshots; delivers a `pairtern.worktree.summary.v2` summary with bounded redacted native facts (`independent_proof: false`, `claims_final_verification: false`), or a safe failure code plus bounded `failure_details` behind `claim`/`evidence` while notifications remain fixed identifiers only.
+- `ptern handoff worktree`: runs one bounded Gemini turn in a clean exclusive real linked Git worktree verified via fixed read-only Git (`--no-optional-locks`, `core.fsmonitor=false`) and independent bounded snapshots. Reads strict JSON `{worktree, prompt, allowed, timeout_secs}` on stdin plus two independently optional explicit observation-only strings: `task_code` (ASCII alphanumeric start, followed by ASCII alphanumeric / `.` / `_` / `-`, max 80 bytes) and `task_title` (single-line UTF-8 including Chinese, max 120 characters and 360 UTF-8 bytes). The caller/generator must pass `task_code` and `task_title` explicitly when desired; PairTern never infers them from `prompt`, paths, or `run_id`, rejects null/empty/oversized/control/bidi/secret/UUID/path-like values before launch (`exit 2`, zero writes), and leaves historical tasks unchanged. Both fields are stored strictly in `.pairtern/monitor/<run_id>/meta.json` and exposed in `monitor-snapshot` / Web `/api/snapshot` as observation labels only (never affecting worktree authorization, task binding, worker prompt, formal protocol records, notifications, or review). Delivers a `pairtern.worktree.summary.v2` summary with bounded redacted native facts (`independent_proof: false`, `claims_final_verification: false`), or a safe failure code plus bounded `failure_details` behind `claim`/`evidence` while notifications remain fixed identifiers only.
 - `ptern handoff start <correct|flawed|failure>`: delegates strictly to Windows `pairtern::native::start` (rejected on non-Windows; never falls back to `MockHost`). Real host sending is currently disabled by policy, so preflight rejects with exit code `1` and zero writes. If a delivery is created and host notification is not accepted (for example `LaunchBlocked`), the command preserves `run_id`, delivery records, and notification receipt state and exits `1`.
 - `ptern handoff inspect <RUN_ID>`: read-only verification via `inspect_handoff_notification` without resending.
 - `ptern handoff claim <RUN_ID>`: exclusive claim via `claim_handoff`; only the first successful claim emits `claim_receipt`.
@@ -51,6 +51,17 @@ $env:CODEX_THREAD_ID = "11111111-2222-4333-8444-555555555555"
 
 # Real host sending is currently disabled by policy: this exits 1 with zero writes.
 ptern handoff start correct
+
+# Dispatch a bounded worktree run with explicit observation-only task_code and task_title
+# (both fields are independently optional; callers must pass them explicitly, and historical runs are untouched):
+@{
+  worktree = $LinkedWorktree
+  prompt = "Implement the bounded change and run offline verification."
+  allowed = @("src/monitor.rs", "tests/monitor.rs")
+  timeout_secs = 900
+  task_code = "TASK-042-PTERN-M38C-METADATA-V1"
+  task_title = "补齐业务任务编号与标题元数据"
+} | ConvertTo-Json -Depth 4 -Compress | ptern --store-root $PrivateStore handoff worktree
 
 # For an existing handoff run under cwd/.pairtern/:
 ptern handoff inspect <RUN_ID>

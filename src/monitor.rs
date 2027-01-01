@@ -44,6 +44,9 @@ pub const MAX_EVENT_SUMMARY_BYTES: usize = 120;
 pub const MAX_STEP_ID_BYTES: usize = 64;
 pub const MAX_LABEL_BYTES: usize = 64;
 pub const MAX_WORKSPACE_LABEL_BYTES: usize = 64;
+pub const MAX_TASK_CODE_BYTES: usize = 80;
+pub const MAX_TASK_TITLE_CHARS: usize = 120;
+pub const MAX_TASK_TITLE_BYTES: usize = 360;
 pub const MAX_MODEL_BYTES: usize = 64;
 pub const MAX_REL_PATH_BYTES: usize = 260;
 
@@ -157,6 +160,13 @@ impl MonitorActor {
     }
 }
 
+fn deserialize_opt_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MonitorMeta {
@@ -167,6 +177,18 @@ pub struct MonitorMeta {
     pub executor: MonitorActor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_label: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_code: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -217,11 +239,23 @@ impl MonitorMeta {
             orchestrator,
             executor,
             workspace_label: safe_workspace,
+            task_code: None,
+            task_title: None,
             allowed_count,
             allowed_preview,
             timeout_secs,
             started_at,
         }
+    }
+
+    pub fn with_task_metadata(
+        mut self,
+        task_code: Option<String>,
+        task_title: Option<String>,
+    ) -> Self {
+        self.task_code = task_code.filter(|code| is_valid_task_code(code));
+        self.task_title = task_title.filter(|title| is_valid_task_title(title));
+        self
     }
 
     pub fn validate(&self, expected_run_id: &RunId) -> Result<(), &'static str> {
@@ -240,6 +274,16 @@ impl MonitorMeta {
             && !is_safe_workspace_label(ws)
         {
             return Err("invalid_workspace_label");
+        }
+        if let Some(code) = &self.task_code
+            && !is_valid_task_code(code)
+        {
+            return Err("invalid_task_code");
+        }
+        if let Some(title) = &self.task_title
+            && !is_valid_task_title(title)
+        {
+            return Err("invalid_task_title");
         }
         if self.allowed_preview.len() > MAX_ALLOWED_PREVIEW {
             return Err("too_many_allowed_preview");
@@ -830,6 +874,10 @@ pub struct MonitorRunView {
     pub executor: Option<MonitorActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1451,6 +1499,8 @@ pub fn query_monitor_snapshot_at(
             orchestrator: meta_ref.map(|m| m.orchestrator.clone()),
             executor: meta_ref.map(|m| m.executor.clone()),
             workspace_label: meta_ref.and_then(|m| m.workspace_label.clone()),
+            task_code: meta_ref.and_then(|m| m.task_code.clone()),
+            task_title: meta_ref.and_then(|m| m.task_title.clone()),
             allowed_count: meta_ref.and_then(|m| m.allowed_count),
             allowed_preview: meta_ref
                 .map(|m| m.allowed_preview.clone())
@@ -1934,8 +1984,141 @@ fn is_control_or_bidi(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
         )
+}
+
+fn contains_uuid_pattern(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 36 {
+        return false;
+    }
+    for start in 0..=bytes.len() - 36 {
+        let w = &bytes[start..start + 36];
+        if w[8] == b'-'
+            && w[13] == b'-'
+            && w[18] == b'-'
+            && w[23] == b'-'
+            && w[0..8].iter().all(u8::is_ascii_hexdigit)
+            && w[9..13].iter().all(u8::is_ascii_hexdigit)
+            && w[14..18].iter().all(u8::is_ascii_hexdigit)
+            && w[19..23].iter().all(u8::is_ascii_hexdigit)
+            && w[24..36].iter().all(u8::is_ascii_hexdigit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_embedded_jwt(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(pos) = rest.find("eyJ") {
+        let candidate = &rest[pos..];
+        let token_len = candidate
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .count();
+        let token = &candidate[..token_len];
+        if token.len() >= 20 && token.bytes().filter(|&b| b == b'.').count() == 2 {
+            return true;
+        }
+        rest = &candidate[3..];
+    }
+    false
+}
+
+fn contains_unsafe_path_pattern(s: &str) -> bool {
+    if s.contains('\\') || s.contains("../") || s.contains("~/") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("file://") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 {
+        for i in 0..=bytes.len() - 3 {
+            if bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && bytes[i + 2] == b'/'
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    for tok in s.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | ','
+                    | ';'
+                    | ':'
+                    | '，'
+                    | '。'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+            )
+    }) {
+        if let Some(rest) = tok.strip_prefix('/')
+            && rest.contains('/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_valid_task_code(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TASK_CODE_BYTES {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    // Only the fixed business prefix overlaps the sensitive "sk-" marker.
+    // Keep the entire suffix and all other monitor fields under the original checks.
+    let label = s.strip_prefix("TASK-").unwrap_or(s);
+    !contains_secret_pattern(label) && !contains_uuid_pattern(s) && !contains_embedded_jwt(s)
+}
+
+pub fn is_valid_task_title(s: &str) -> bool {
+    if s.is_empty()
+        || s.len() > MAX_TASK_TITLE_BYTES
+        || s.chars().count() > MAX_TASK_TITLE_CHARS
+        || s != s.trim()
+        || s.trim().is_empty()
+        || s.chars().any(is_control_or_bidi)
+    {
+        return false;
+    }
+    !contains_secret_pattern(s)
+        && !contains_uuid_pattern(s)
+        && !contains_embedded_jwt(s)
+        && !contains_unsafe_path_pattern(s)
 }
 
 pub(crate) fn contains_secret_pattern(text: &str) -> bool {

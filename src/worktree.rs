@@ -12,7 +12,10 @@ use crate::{
         query_git_status, verify_git_linked_identity,
         verify_git_snapshot_equivalence_with_baseline_ignored,
     },
-    monitor::{MonitorActor, MonitorStage, extract_safe_workspace_label},
+    monitor::{
+        MonitorActor, MonitorStage, extract_safe_workspace_label, is_valid_task_code,
+        is_valid_task_title,
+    },
     monitor_storage::MonitorLiveSink,
     observation::{NativeObservationSummary, extract_native_observation},
     trusted::{OriginBinding, TransportObservation, VerifiedQueueRequest},
@@ -56,12 +59,21 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeRequest {
     pub worktree: String,
     pub prompt: String,
     pub allowed: Vec<String>,
     pub timeout_secs: u64,
+    pub task_code: Option<String>,
+    pub task_title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +83,10 @@ struct RawWorktreeRequest {
     prompt: String,
     allowed: Vec<String>,
     timeout_secs: u64,
+    #[serde(default, deserialize_with = "deserialize_present_string")]
+    task_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_string")]
+    task_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,11 +338,24 @@ pub fn parse_worktree_request(bytes: &[u8]) -> Result<WorktreeRequest, &'static 
         }
     }
 
+    if let Some(code) = raw.task_code.as_deref()
+        && !is_valid_task_code(code)
+    {
+        return Err("invalid_request");
+    }
+    if let Some(title) = raw.task_title.as_deref()
+        && !is_valid_task_title(title)
+    {
+        return Err("invalid_request");
+    }
+
     let req = WorktreeRequest {
         worktree: raw.worktree,
         prompt: raw.prompt,
         allowed,
         timeout_secs: raw.timeout_secs,
+        task_code: raw.task_code,
+        task_title: raw.task_title,
     };
 
     // Preliminary size check so oversized prompts fail early with invalid_request (exit 2).
@@ -1874,6 +1903,8 @@ where
         orchestrator: MonitorActor::sanitized("codex", "Codex", None),
         executor: MonitorActor::sanitized("gemini", "Gemini", Some(model)),
         workspace_label: extract_safe_workspace_label(&verified.canonical_cwd),
+        task_code: req.task_code.clone(),
+        task_title: req.task_title.clone(),
         allowed: Some(req.allowed.clone()),
         timeout_secs: Some(req.timeout_secs),
         line_parser: Some(live::parse_agy_live_event),
@@ -2115,6 +2146,8 @@ mod tests {
             prompt: "Update src/lib.rs".to_string(),
             allowed: vec!["src/lib.rs".to_string()],
             timeout_secs: 120,
+            task_code: None,
+            task_title: None,
         };
         let prompt = build_worker_prompt(r"D:\wt\linked", &req).unwrap();
         let lower = prompt.to_ascii_lowercase();
@@ -2404,6 +2437,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let calls = AtomicU64::new(0);
             let err = run_worktree_worker_pipeline(
@@ -2461,6 +2496,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let err = run_worktree_worker_pipeline(
                 &canonicalize_local_dir(&store).unwrap(),
@@ -2510,6 +2547,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let prop = run_worktree_worker_pipeline(
                 &canonicalize_local_dir(&store).unwrap(),
@@ -2567,6 +2606,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string(), "src/.gitignore".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let err = run_worktree_worker_pipeline(
                 &canonicalize_local_dir(&store).unwrap(),
@@ -2621,6 +2662,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let err = run_worktree_worker_pipeline(
                 &canonicalize_local_dir(&store).unwrap(),
@@ -2678,6 +2721,8 @@ mod tests {
                 prompt: "Edit src/lib.rs".to_string(),
                 allowed: vec!["src/lib.rs".to_string()],
                 timeout_secs: 60,
+                task_code: None,
+                task_title: None,
             };
             let err = run_worktree_worker_pipeline(
                 &canonicalize_local_dir(&store).unwrap(),

@@ -301,6 +301,8 @@ fn v2_02_scheme_b_async_registration_before_worker_finishes_for_develop_bundle_w
                     prompt: "Update src/lib.rs".to_string(),
                     allowed: vec!["src/lib.rs".to_string()],
                     timeout_secs: 60,
+                    task_code: None,
+                    task_title: None,
                 };
                 execute_worktree_with_deps_and_on_run_created(
                     &store_clone,

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use pairtern::native::worktree::{
     CHECK_UTF8_NONEMPTY_NO_NUL, CHECK_WORKTREE_STABLE, WORKTREE_SUMMARY_SCHEMA,
-    WORKTREE_TASK_SCHEMA, WorktreeDeliverySummary, WorktreeTaskBinding, execute_worktree_with_deps,
+    WORKTREE_TASK_SCHEMA, WorktreeDeliverySummary, WorktreeTaskBinding,
+    build_canonical_task_prompt, build_worker_prompt, execute_worktree_with_deps,
     parse_worktree_request, verify_linked_worktree,
 };
 use pairtern::trusted::{OriginBinding, TransportObservation};
@@ -885,4 +886,427 @@ fn snapshot_only_fallback_stays_conservative_for_unverified_cache_files() {
     };
     assert!(dev.proposal.is_none());
     assert_eq!(dev.failure.as_deref(), Some("out_of_scope_change"));
+}
+
+#[test]
+fn m38c_worktree_request_task_metadata_parsing_validation_and_prelaunch_rejection() {
+    let fx = TempFixture::new("m38c-req");
+    let store_base = fx.path().join("store");
+    fs::create_dir(&store_base).unwrap();
+    let valid_wt = fx.path().join("some-wt");
+    let wt_str = valid_wt.to_str().unwrap();
+
+    // 1. Legacy request (both omitted) keeps original behavior.
+    let legacy = parse_worktree_request(
+        json!({
+            "worktree": wt_str,
+            "prompt": "TASK-999: do not infer this",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("legacy request must remain valid");
+    assert_eq!(legacy.task_code, None);
+    assert_eq!(legacy.task_title, None);
+
+    // 2. Both task_code and Chinese task_title provided.
+    let both = parse_worktree_request(
+        json!({
+            "worktree": wt_str,
+            "prompt": "Update metadata",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60,
+            "task_code": "TASK-042-PTERN-M38C-METADATA-V1",
+            "task_title": "补齐业务任务编号与标题元数据（CLI/Web 快照）"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("both fields valid");
+    assert_eq!(
+        both.task_code.as_deref(),
+        Some("TASK-042-PTERN-M38C-METADATA-V1")
+    );
+    assert_eq!(
+        both.task_title.as_deref(),
+        Some("补齐业务任务编号与标题元数据（CLI/Web 快照）")
+    );
+
+    // 3. Independently optional: only task_code, only task_title.
+    let only_code = parse_worktree_request(
+        json!({
+            "worktree": wt_str,
+            "prompt": "Update metadata",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60,
+            "task_code": "M38C_042.v1"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("only task_code valid");
+    assert_eq!(only_code.task_code.as_deref(), Some("M38C_042.v1"));
+    assert_eq!(only_code.task_title, None);
+
+    let only_title = parse_worktree_request(
+        json!({
+            "worktree": wt_str,
+            "prompt": "Update metadata",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60,
+            "task_title": "仅传入中文单行任务标题"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("only task_title valid");
+    assert_eq!(only_title.task_code, None);
+    assert_eq!(
+        only_title.task_title.as_deref(),
+        Some("仅传入中文单行任务标题")
+    );
+
+    // 4. Exact boundary checks: 80-byte task_code, 120 Chinese chars (360 bytes), 90 4-byte chars (360 bytes).
+    let code_80 = format!("A{}", "b".repeat(79));
+    let title_120_zh = "中".repeat(120);
+    assert_eq!(title_120_zh.chars().count(), 120);
+    assert_eq!(title_120_zh.len(), 360);
+    let max_ok = parse_worktree_request(
+        json!({
+            "worktree": wt_str,
+            "prompt": "boundary check",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 60,
+            "task_code": code_80,
+            "task_title": title_120_zh
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("exact max bounds must be accepted");
+    assert_eq!(max_ok.task_code.as_deref(), Some(code_80.as_str()));
+    assert_eq!(max_ok.task_title.as_deref(), Some(title_120_zh.as_str()));
+
+    let title_90_4byte = "\u{20000}".repeat(90);
+    assert_eq!(title_90_4byte.chars().count(), 90);
+    assert_eq!(title_90_4byte.len(), 360);
+    assert!(
+        parse_worktree_request(
+            json!({
+                "worktree": wt_str,
+                "prompt": "boundary check",
+                "allowed": ["src/lib.rs"],
+                "timeout_secs": 60,
+                "task_title": title_90_4byte
+            })
+            .to_string()
+            .as_bytes()
+        )
+        .is_ok()
+    );
+
+    // 5. Full pre-launch CLI rejection matrix (exit 2, invalid_request, zero writes).
+    let code_81 = format!("A{}", "b".repeat(80));
+    let title_121_ascii = "a".repeat(121);
+    let title_91_4byte = "\u{20000}".repeat(91);
+    let wt_json = json!(wt_str);
+    let invalid_payloads: Vec<Vec<u8>> = vec![
+        // Unknown key
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_name": "nope"})
+            .to_string()
+            .into_bytes(),
+        // Duplicate task_code / task_title keys
+        format!(
+            r#"{{"worktree":{wt_json},"prompt":"hi","allowed":["src/lib.rs"],"timeout_secs":60,"task_code":"A-1","task_code":"A-2"}}"#
+        )
+        .into_bytes(),
+        format!(
+            r#"{{"worktree":{wt_json},"prompt":"hi","allowed":["src/lib.rs"],"timeout_secs":60,"task_title":"一","task_title":"二"}}"#
+        )
+        .into_bytes(),
+        // Null and non-string types
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": Value::Null})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": Value::Null})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": 42})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": true})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": ["A-1"]})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": {"t": "x"}})
+            .to_string()
+            .into_bytes(),
+        // Empty / blank / untrimmed
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": ""})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": ""})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "   "})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": " 标题"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "标题 "})
+            .to_string()
+            .into_bytes(),
+        // Invalid task_code syntax / non-ASCII / length > 80
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "-TASK-1"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "_TASK-1"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": ".TASK-1"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "TASK 042"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "TASK/042"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "任务-042"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": code_81})
+            .to_string()
+            .into_bytes(),
+        // Over-limit task_title (>120 chars, >360 UTF-8 bytes)
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": title_121_ascii})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": title_91_4byte})
+            .to_string()
+            .into_bytes(),
+        // Newline, control, ANSI, bidi characters
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "第一行\n第二行"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "第一行\r第二行"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "第一行\u{2028}第二行"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "标题\t制表"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "标题\x1b[31m红\x1b[0m"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "标题\u{202E}反转"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "标题\u{2066}隔离"})
+            .to_string()
+            .into_bytes(),
+        // Secret patterns, JWT, and session UUIDs
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "sk-live-123456789"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": "ghp_SecretToken12345"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_code": ORIGIN_UUID})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "泄露 sk-live-987654321"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "泄露 Bearer abc123"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "泄露eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": format!("会话 {ORIGIN_UUID}")})
+            .to_string()
+            .into_bytes(),
+        // Path leakage in task_title
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": r"修复 C:\Users\Alice\repo"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "修复 D:/Dev-Env/secret"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": r"访问 \\server\share\file"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "穿越 ../secret/file"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "读取 /etc/passwd"})
+            .to_string()
+            .into_bytes(),
+        json!({"worktree": wt_str, "prompt": "hi", "allowed": ["src/lib.rs"], "timeout_secs": 60, "task_title": "读取 ~/.pairtern-live/live.json"})
+            .to_string()
+            .into_bytes(),
+    ];
+
+    for payload in invalid_payloads {
+        let (code, val) = invoke_cli_worktree(&store_base, &["worktree"], &payload);
+        assert_eq!(
+            code,
+            2,
+            "expected exit 2 for payload: {}",
+            String::from_utf8_lossy(&payload)
+        );
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["action"], "worktree");
+        assert_eq!(val["diagnostic_code"], "invalid_request");
+        assert!(!store_base.join(STORE_DIR_NAME).exists());
+    }
+}
+
+#[test]
+fn m38c_task_metadata_preserves_permissions_prompt_binding_notification_and_formal_protocol() {
+    let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
+    let fx1 = TempFixture::new("m38c-invar-plain");
+    let (store1, wt1, _git1) = fx1.create_disjoint_linked_worktree();
+    let verified1 = verify_linked_worktree(&store1, &wt1).unwrap();
+
+    let req_plain = parse_worktree_request(
+        json!({
+            "worktree": wt1.to_str().unwrap(),
+            "prompt": "Update initial() to return 42.",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let req_tagged = parse_worktree_request(
+        json!({
+            "worktree": wt1.to_str().unwrap(),
+            "prompt": "Update initial() to return 42.",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_code": "TASK-042-PTERN-M38C-METADATA-V1",
+            "task_title": "补齐业务任务编号与标题元数据"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    // Canonical task binding, input digest, and worker prompt MUST be byte-for-byte identical.
+    let binding_plain = build_canonical_task_prompt(&verified1, &req_plain).unwrap();
+    let binding_tagged = build_canonical_task_prompt(&verified1, &req_tagged).unwrap();
+    assert_eq!(binding_plain, binding_tagged);
+    assert_eq!(
+        compute_sha256_digest(binding_plain.as_bytes()),
+        compute_sha256_digest(binding_tagged.as_bytes())
+    );
+    assert!(!binding_tagged.contains("TASK-042-PTERN-M38C-METADATA-V1"));
+    assert!(!binding_tagged.contains("补齐业务任务编号与标题元数据"));
+
+    let worker_plain = build_worker_prompt(&verified1.canonical_cwd_str, &req_plain).unwrap();
+    let worker_tagged = build_worker_prompt(&verified1.canonical_cwd_str, &req_tagged).unwrap();
+    assert_eq!(worker_plain, worker_tagged);
+    assert!(!worker_tagged.contains("TASK-042-PTERN-M38C-METADATA-V1"));
+    assert!(!worker_tagged.contains("补齐业务任务编号与标题元数据"));
+
+    // Run full end-to-end worktree handoff with task_code & task_title and verify zero protocol drift.
+    let run_id = generate_unique_run_id().unwrap();
+    let expected_worker_prompt = worker_plain.clone();
+    let mut observed_notify_args: Vec<String> = Vec::new();
+    let report = execute_worktree_with_deps(
+        &store1,
+        &origin,
+        run_id.clone(),
+        &req_tagged,
+        TEST_MODEL,
+        |cwd, prompt, timeout| {
+            assert_eq!(prompt, expected_worker_prompt);
+            assert_eq!(timeout, 120);
+            fs::write(
+                cwd.join("src").join("lib.rs"),
+                "pub fn initial() -> u32 { 42 }\n",
+            )
+            .unwrap();
+            Ok(valid_ndjson_stream(cwd.to_str().unwrap(), "request-review"))
+        },
+        |queue_req| {
+            observed_notify_args = queue_req
+                .arguments()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            TransportObservation::CleanExit
+        },
+    )
+    .expect("tagged worktree execution succeeds");
+
+    assert_eq!(report.delivery_outcome, DeliveryOutcome::Success);
+    assert_eq!(
+        report.input_digest,
+        compute_sha256_digest(binding_plain.as_bytes())
+    );
+    let joined_notify = observed_notify_args.join(" ");
+    assert!(!joined_notify.contains("TASK-042-PTERN-M38C-METADATA-V1"));
+    assert!(!joined_notify.contains("补齐业务任务编号与标题元数据"));
+
+    // Formal evidence and runs/<run_id>/ files remain strictly unchanged.
+    let grant = claim_handoff(&store1, origin.context(), &run_id).unwrap();
+    let ev = load_review_evidence(&store1, origin.context(), &grant.claim_receipt).unwrap();
+    let criteria: serde_json::Value =
+        serde_json::from_str(&ev.original_task_criteria.task_spec_json).unwrap();
+    assert_eq!(criteria, json!({"prompt": binding_plain}));
+    let persisted_binding: WorktreeTaskBinding =
+        serde_json::from_str(criteria["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(persisted_binding.schema, WORKTREE_TASK_SCHEMA);
+    assert_eq!(persisted_binding.allowed, vec!["src/lib.rs"]);
+    let UntrustedDeliveryEvidence::Development(dev) = ev.untrusted_evidence else {
+        panic!("expected development submission");
+    };
+    let summary: WorktreeDeliverySummary =
+        serde_json::from_str(&dev.proposal.unwrap().text).unwrap();
+    assert_eq!(summary.schema, WORKTREE_SUMMARY_SCHEMA);
+    assert_eq!(summary.changes.len(), 1);
+    assert_eq!(summary.changes[0].path, "src/lib.rs");
+
+    finish_handoff(
+        &store1,
+        origin.context(),
+        ExternalReviewSubmission {
+            claim_receipt: grant.claim_receipt,
+            decision: ResolutionDecision::Accepted,
+            reason: NonEmptyText::new("Verified unchanged formal protocol").unwrap(),
+            evidence: NonEmptyText::new("Hashes and binding identical").unwrap(),
+        },
+    )
+    .unwrap();
+
+    let run_dir = store1
+        .join(STORE_DIR_NAME)
+        .join("runs")
+        .join(run_id.as_str());
+    let mut run_files: Vec<String> = fs::read_dir(&run_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    run_files.sort();
+    assert_eq!(
+        run_files,
+        vec![
+            "ack.json",
+            "claim.json",
+            "delivery.json",
+            "resolution.json",
+            "run.json"
+        ]
+    );
 }

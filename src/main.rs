@@ -74,7 +74,9 @@ Handoff operations (single JSON output; pack and doctor --print-profile are offl
   handoff develop    Send one UTF-8 prompt (up to 32 KiB on stdin) and queue a notification
                      Review the untrusted proposal separately before applying changes
   handoff worktree   Run one bounded Gemini turn in a clean exclusive linked Git worktree
-                     Read strict JSON {worktree,prompt,allowed,timeout_secs} on stdin;
+                     Read strict JSON {worktree,prompt,allowed,timeout_secs} plus optional
+                     explicit observation strings {task_code,task_title} on stdin (never
+                     inferred from prompt/path/run_id; historical tasks unchanged);
                      verify read-only Git identity/status, scope, hashes, UTF-8/no-NUL
                      content, and stability; record v2 bounded native facts or failure
                      details behind claim/evidence and queue a fixed identifier notice

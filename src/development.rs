@@ -132,6 +132,8 @@ pub(crate) struct MonitorLaunchSpec {
     pub orchestrator: MonitorActor,
     pub executor: MonitorActor,
     pub workspace_label: Option<String>,
+    pub task_code: Option<String>,
+    pub task_title: Option<String>,
     pub allowed: Option<Vec<String>>,
     pub timeout_secs: Option<u64>,
     pub line_parser: Option<LiveLineParserFn>,

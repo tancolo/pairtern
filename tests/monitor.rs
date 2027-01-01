@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +34,7 @@ use pairtern::monitor_storage::{
     monitor_meta_path, monitor_run_dir, probe_alive_lock, write_last_preflight_error,
     write_monitor_live_atomic, write_monitor_meta_once,
 };
+use pairtern::monitor_web::{MonitorServerConfig, MonitorStoreMode, MonitorWebServer};
 use pairtern::native::worktree::{
     ChangedFileSummary, WORKTREE_SUMMARY_SCHEMA_V2, WorktreeDeliverySummary,
     execute_worktree_with_git_deps, parse_worktree_request,
@@ -2848,4 +2850,734 @@ fn r6_doctor_print_profile_strict_env_isolation_and_synthetic_candidates() {
             "candidate path '{p}' escaped synthetic env root '{root_prefix}'"
         );
     }
+}
+
+fn http_get_local_snapshot(port: u16) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let req = format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8(raw).expect("utf8 http response");
+    let (head, body) = text.split_once("\r\n\r\n").expect("http framing");
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    (status, serde_json::from_str(body).expect("valid json body"))
+}
+
+#[test]
+fn m38c_task_metadata_e2e_flow_chinese_partial_omission_no_inference_same_code_and_web_snapshot() {
+    let fx = ScopedDir::new("m38c-e2e");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
+
+    let run_worktree_case =
+        |label: &str, run_id_str: &str, payload: serde_json::Value, new_val: u32| -> RunId {
+            let wt_fx = ScopedDir::new(label);
+            let main_wt = wt_fx.path().join("main");
+            let common = main_wt.join(".git");
+            let gitdir = common.join("worktrees").join("wt1");
+            let wt = wt_fx.path().join("TASK-888-linked-proj");
+            fs::create_dir_all(common.join("info")).unwrap();
+            fs::create_dir_all(&gitdir).unwrap();
+            fs::create_dir_all(wt.join("src")).unwrap();
+            fs::write(
+                wt.join(".git"),
+                format!("gitdir: {}\n", gitdir.to_str().unwrap().replace('\\', "/")),
+            )
+            .unwrap();
+            fs::write(
+                gitdir.join("gitdir"),
+                format!("{}\n", wt.join(".git").to_str().unwrap().replace('\\', "/")),
+            )
+            .unwrap();
+            fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+            fs::write(gitdir.join("HEAD"), format!("{SAMPLE_HEAD_OID}\n")).unwrap();
+            fs::write(common.join("info").join("exclude"), "# base\n").unwrap();
+            fs::write(wt.join("src").join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+            let rev = format!(
+                "{}\n{}\n{}\ntrue\nfalse\n{SAMPLE_HEAD_OID}\n",
+                wt.display(),
+                gitdir.display(),
+                common.display()
+            )
+            .into_bytes();
+            let list = format!(
+                "worktree {}\nHEAD {SAMPLE_HEAD_OID}\n\nworktree {}\nHEAD {SAMPLE_HEAD_OID}\n",
+                main_wt.display(),
+                wt.display()
+            )
+            .into_bytes();
+            let status = Arc::new(Mutex::new(Vec::new()));
+            let runner = MockGitRunner {
+                rev_parse: rev,
+                wt_list: list,
+                status: Arc::clone(&status),
+            };
+
+            let mut obj = payload.as_object().unwrap().clone();
+            obj.insert("worktree".to_string(), json!(wt.to_str().unwrap()));
+            let req = parse_worktree_request(serde_json::Value::Object(obj).to_string().as_bytes())
+                .expect("valid request");
+            let run_id = RunId::new(run_id_str).unwrap();
+            let meta_path = monitor_meta_path(&store, &run_id);
+            let st_clone = Arc::clone(&status);
+            let report = execute_worktree_with_git_deps(
+                &store,
+                &origin,
+                run_id.clone(),
+                &req,
+                MODEL,
+                &runner,
+                move |cwd, _, _| {
+                    assert!(
+                        wait_until(Duration::from_secs(3), || meta_path.is_file()),
+                        "monitor worker must persist meta.json for {run_id_str}"
+                    );
+                    fs::write(
+                        cwd.join("src").join("lib.rs"),
+                        format!("pub fn v() -> u32 {{ {new_val} }}\n"),
+                    )
+                    .unwrap();
+                    *st_clone.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+                    Ok((valid_worktree_ndjson(cwd), 0))
+                },
+                |_| TransportObservation::CleanExit,
+            )
+            .expect("worktree dispatch succeeds");
+            assert_eq!(report.delivery_outcome, DeliveryOutcome::Success);
+            assert!(wait_until(Duration::from_secs(3), || {
+                !monitor_alive_lock_path(&store, &run_id).exists()
+            }));
+            run_id
+        };
+
+    // 1. Full Chinese title + task_code
+    let run_both_a = run_worktree_case(
+        "m38c-both-a",
+        "m38c-run-both-a",
+        json!({
+            "prompt": "Update v() to 2",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_code": "TASK-042-PTERN-M38C-METADATA-V1",
+            "task_title": "补齐业务任务编号与中文单行标题"
+        }),
+        2,
+    );
+
+    // 2. Same task_code on a DIFFERENT run_id -> must stay completely independent!
+    let run_both_b = run_worktree_case(
+        "m38c-both-b",
+        "m38c-run-both-b",
+        json!({
+            "prompt": "Update v() to 3",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_code": "TASK-042-PTERN-M38C-METADATA-V1",
+            "task_title": "同一编号第二次独立运行"
+        }),
+        3,
+    );
+
+    // 3. Only task_code (task_title omitted)
+    let run_code_only = run_worktree_case(
+        "m38c-code-only",
+        "m38c-run-code-only",
+        json!({
+            "prompt": "Update v() to 4",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_code": "M38C_042.only"
+        }),
+        4,
+    );
+
+    // 4. Only Chinese task_title (task_code omitted)
+    let run_title_only = run_worktree_case(
+        "m38c-title-only",
+        "m38c-run-title-only",
+        json!({
+            "prompt": "Update v() to 5",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_title": "仅含中文标题无编号"
+        }),
+        5,
+    );
+
+    // 5. Both omitted, with tempting TASK-999 in prompt, TASK-888 in worktree name, job-777 in run_id -> MUST NOT infer!
+    let run_none = run_worktree_case(
+        "m38c-none",
+        "job-777-no-infer",
+        json!({
+            "prompt": "# TASK-999-DO-NOT-INFER\n请勿从 prompt 推测标题",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120
+        }),
+        6,
+    );
+
+    // 6. Other entry points (develop, bundle, simulation) omit both fields by default.
+    let run_dev = RunId::new("m38c-run-dev").unwrap();
+    let dev_meta_path = monitor_meta_path(&store, &run_dev);
+    execute_proposal_monitored_with_deps(
+        &store,
+        &origin,
+        run_dev.clone(),
+        "develop",
+        "TASK-555: develop prompt",
+        MonitorActor::sanitized("codex", "Codex", None),
+        MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+        move |_, _| {
+            assert!(wait_until(Duration::from_secs(3), || dev_meta_path.is_file()));
+            Ok(Proposal {
+                text: "proposal".into(),
+                model: MODEL.into(),
+                total_tokens: Some(10),
+            })
+        },
+        |_| TransportObservation::CleanExit,
+    )
+    .unwrap();
+    let sim = run_simulation(&store, SimulationScenario::Correct, None).unwrap();
+
+    // 7. Vendor-neutral non-Codex/Gemini meta with task metadata.
+    let (claude_run, _) = seed_sim_run_stage(
+        &store,
+        "m38c-run-claude",
+        SimulationScenario::Correct,
+        "2026-04-01T12:00:00Z",
+        "delivered",
+    );
+    let claude_meta = MonitorMeta::new(
+        claude_run.run_id.clone(),
+        "worktree",
+        MonitorActor::sanitized("claude", "Claude", Some("claude-sonnet")),
+        MonitorActor::sanitized("codex_cli", "Codex CLI", Some("gpt-5")),
+        Some("neutral-wt".to_string()),
+        Some(&["src/lib.rs".to_string()]),
+        Some(180),
+        Timestamp::new("2026-04-01T12:00:00Z").unwrap(),
+    )
+    .with_task_metadata(
+        Some("VENDOR-NEUTRAL-01".to_string()),
+        Some("厂商中性任务标题".to_string()),
+    );
+    write_monitor_meta_once(&store, &claude_meta).unwrap();
+
+    // Check raw meta.json omission & presence on disk.
+    let raw_meta_both: serde_json::Value =
+        serde_json::from_slice(&fs::read(monitor_meta_path(&store, &run_both_a)).unwrap()).unwrap();
+    assert_eq!(
+        raw_meta_both["task_code"],
+        "TASK-042-PTERN-M38C-METADATA-V1"
+    );
+    assert_eq!(
+        raw_meta_both["task_title"],
+        "补齐业务任务编号与中文单行标题"
+    );
+
+    let raw_meta_code_only: serde_json::Value =
+        serde_json::from_slice(&fs::read(monitor_meta_path(&store, &run_code_only)).unwrap())
+            .unwrap();
+    assert_eq!(raw_meta_code_only["task_code"], "M38C_042.only");
+    assert!(raw_meta_code_only.get("task_title").is_none());
+
+    let raw_meta_title_only: serde_json::Value =
+        serde_json::from_slice(&fs::read(monitor_meta_path(&store, &run_title_only)).unwrap())
+            .unwrap();
+    assert!(raw_meta_title_only.get("task_code").is_none());
+    assert_eq!(raw_meta_title_only["task_title"], "仅含中文标题无编号");
+
+    let raw_meta_none: serde_json::Value =
+        serde_json::from_slice(&fs::read(monitor_meta_path(&store, &run_none)).unwrap()).unwrap();
+    assert!(raw_meta_none.get("task_code").is_none());
+    assert!(raw_meta_none.get("task_title").is_none());
+
+    let raw_meta_dev: serde_json::Value =
+        serde_json::from_slice(&fs::read(monitor_meta_path(&store, &run_dev)).unwrap()).unwrap();
+    assert!(raw_meta_dev.get("task_code").is_none());
+    assert!(raw_meta_dev.get("task_title").is_none());
+
+    // Verify formal runs/<run_id> purity (no extra files added).
+    let canonical = BTreeSet::from([
+        RUN_FILE.to_string(),
+        DELIVERY_FILE.to_string(),
+        CLAIM_FILE.to_string(),
+        RESOLUTION_FILE.to_string(),
+        ACK_FILE.to_string(),
+    ]);
+    for id in [
+        &run_both_a,
+        &run_both_b,
+        &run_code_only,
+        &run_title_only,
+        &run_none,
+    ] {
+        assert!(canonical_run_files(&store, id).is_subset(&canonical));
+    }
+
+    // Check query_monitor_snapshot + serialized JSON omission rules.
+    let snap = query_monitor_snapshot(&store, DEFAULT_MONITOR_SNAPSHOT_LIMIT).unwrap();
+    assert_eq!(snap.total_runs, 8);
+    assert!(!snap.has_inconsistent);
+    let snap_json: serde_json::Value = serde_json::to_value(&snap).unwrap();
+    let find_json = |id: &RunId| {
+        snap_json["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["run_id"] == id.as_str())
+            .unwrap()
+            .clone()
+    };
+
+    let j_a = find_json(&run_both_a);
+    let j_b = find_json(&run_both_b);
+    assert_ne!(j_a["run_id"], j_b["run_id"]);
+    assert_eq!(j_a["task_code"], "TASK-042-PTERN-M38C-METADATA-V1");
+    assert_eq!(j_a["task_title"], "补齐业务任务编号与中文单行标题");
+    assert_eq!(j_b["task_code"], "TASK-042-PTERN-M38C-METADATA-V1");
+    assert_eq!(j_b["task_title"], "同一编号第二次独立运行");
+
+    let j_code = find_json(&run_code_only);
+    assert_eq!(j_code["task_code"], "M38C_042.only");
+    assert!(j_code.get("task_title").is_none());
+
+    let j_title = find_json(&run_title_only);
+    assert!(j_title.get("task_code").is_none());
+    assert_eq!(j_title["task_title"], "仅含中文标题无编号");
+
+    for omitted_id in [&run_none, &run_dev, &sim.run_id] {
+        let j = find_json(omitted_id);
+        assert!(j.get("task_code").is_none());
+        assert!(j.get("task_title").is_none());
+    }
+
+    let j_claude = find_json(&claude_run.run_id);
+    assert_eq!(j_claude["task_code"], "VENDOR-NEUTRAL-01");
+    assert_eq!(j_claude["task_title"], "厂商中性任务标题");
+
+    // Verify existing Local Web GET /api/snapshot exposes exact same task_code/task_title fields.
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store.clone()),
+        MonitorServerConfig::default(),
+    )
+    .expect("bind local web monitor")
+    .spawn()
+    .expect("spawn local web monitor");
+    let (status_code, web_body) = http_get_local_snapshot(server.port());
+    server.shutdown();
+    server.join();
+    assert_eq!(status_code, 200);
+    let web_runs = web_body["snapshot"]["runs"].as_array().unwrap();
+    assert_eq!(web_runs.len(), 8);
+    let web_a = web_runs
+        .iter()
+        .find(|r| r["run_id"] == run_both_a.as_str())
+        .unwrap();
+    let web_b = web_runs
+        .iter()
+        .find(|r| r["run_id"] == run_both_b.as_str())
+        .unwrap();
+    let web_none = web_runs
+        .iter()
+        .find(|r| r["run_id"] == run_none.as_str())
+        .unwrap();
+    assert_eq!(web_a["task_code"], "TASK-042-PTERN-M38C-METADATA-V1");
+    assert_eq!(web_a["task_title"], "补齐业务任务编号与中文单行标题");
+    assert_eq!(web_b["task_code"], "TASK-042-PTERN-M38C-METADATA-V1");
+    assert_eq!(web_b["task_title"], "同一编号第二次独立运行");
+    assert!(web_none.get("task_code").is_none());
+    assert!(web_none.get("task_title").is_none());
+}
+
+#[test]
+fn m38c_legacy_meta_malicious_tampering_and_meta_write_failure_preserve_formal_state() {
+    let fx = ScopedDir::new("m38c-resilience");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+
+    // 1. Legacy meta.json (no task_code/task_title keys) loads cleanly with sidecar_degraded == false.
+    let (legacy_run, _) = seed_sim_run_stage(
+        &store,
+        "m38c-legacy-meta-01",
+        SimulationScenario::Correct,
+        "2026-04-01T10:00:00Z",
+        "delivered",
+    );
+    let legacy_dir = monitor_run_dir(&store, &legacy_run.run_id);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_meta_json = json!({
+        "schema": MONITOR_META_SCHEMA,
+        "run_id": legacy_run.run_id.as_str(),
+        "mode": "worktree",
+        "orchestrator": { "kind": "codex", "label": "Codex" },
+        "executor": { "kind": "gemini", "label": "Gemini", "model": MODEL },
+        "workspace_label": "legacy-wt",
+        "allowed_count": 1,
+        "allowed_preview": ["src/lib.rs"],
+        "timeout_secs": 120,
+        "started_at": "2026-04-01T10:00:00Z"
+    });
+    fs::write(
+        monitor_meta_path(&store, &legacy_run.run_id),
+        serde_json::to_vec(&legacy_meta_json).unwrap(),
+    )
+    .unwrap();
+
+    let snap_legacy = query_monitor_snapshot(&store, DEFAULT_MONITOR_SNAPSHOT_LIMIT).unwrap();
+    let v_legacy = snap_legacy
+        .runs
+        .iter()
+        .find(|r| r.run_id == legacy_run.run_id.as_str())
+        .unwrap();
+    assert!(!v_legacy.sidecar_degraded);
+    assert_eq!(v_legacy.source, "monitored");
+    assert_eq!(v_legacy.workspace_label.as_deref(), Some("legacy-wt"));
+    assert_eq!(v_legacy.task_code, None);
+    assert_eq!(v_legacy.task_title, None);
+    let v_legacy_json = serde_json::to_value(v_legacy).unwrap();
+    assert!(v_legacy_json.get("task_code").is_none());
+    assert!(v_legacy_json.get("task_title").is_none());
+
+    // 2. Tampered / malicious meta.json payloads MUST degrade safely without changing formal state or leaking.
+    let (tamper_run, _) = seed_sim_run_stage(
+        &store,
+        "m38c-tamper-meta-01",
+        SimulationScenario::Correct,
+        "2026-04-01T10:05:00Z",
+        "delivered",
+    );
+    let tamper_dir = monitor_run_dir(&store, &tamper_run.run_id);
+    fs::create_dir_all(&tamper_dir).unwrap();
+    let tamper_path = monitor_meta_path(&store, &tamper_run.run_id);
+    let rid = tamper_run.run_id.as_str();
+
+    let malicious_metas: Vec<(&str, String)> = vec![
+        (
+            "null_code",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_code": serde_json::Value::Null,
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "null_title",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_title": serde_json::Value::Null,
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "empty_code",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_code": "",
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "secret_code",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_code": "sk-live-tamper999",
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "uuid_title",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_title": format!("会话 {ORIGIN_UUID}"),
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "bidi_newline_title",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_title": "注入\u{202E}\n恶意标题",
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "path_title",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_title": r"路径 C:\Users\Alice\secret.txt",
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "oversized_title",
+            json!({
+                "schema": MONITOR_META_SCHEMA, "run_id": rid, "mode": "worktree",
+                "orchestrator": {"kind": "codex", "label": "Codex"},
+                "executor": {"kind": "gemini", "label": "Gemini"},
+                "task_title": "超".repeat(121),
+                "started_at": "2026-04-01T10:05:00Z"
+            })
+            .to_string(),
+        ),
+        (
+            "duplicate_key",
+            format!(
+                r#"{{"schema":"{MONITOR_META_SCHEMA}","run_id":"{rid}","mode":"worktree","orchestrator":{{"kind":"codex","label":"Codex"}},"executor":{{"kind":"gemini","label":"Gemini"}},"task_code":"A-1","task_code":"A-2","started_at":"2026-04-01T10:05:00Z"}}"#
+            ),
+        ),
+    ];
+
+    for (case_name, raw_json) in malicious_metas {
+        fs::write(&tamper_path, raw_json.as_bytes()).unwrap();
+        let snap = query_monitor_snapshot(&store, DEFAULT_MONITOR_SNAPSHOT_LIMIT).unwrap();
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.run_id == rid)
+            .expect("formal run must remain visible");
+        assert!(
+            run.sidecar_degraded,
+            "malicious meta case '{case_name}' must mark sidecar_degraded"
+        );
+        assert_eq!(run.formal_state, "awaiting_review", "case={case_name}");
+        assert_eq!(
+            run.display_status,
+            DisplayStatus::AwaitingReview,
+            "case={case_name}"
+        );
+        assert_eq!(
+            run.delivery_outcome.as_deref(),
+            Some("success"),
+            "case={case_name}"
+        );
+        assert_eq!(run.task_code, None, "case={case_name}");
+        assert_eq!(run.task_title, None, "case={case_name}");
+        let serialized = serde_json::to_string(run).unwrap();
+        assert!(!serialized.contains("sk-live-tamper999"));
+        assert!(!serialized.contains(ORIGIN_UUID));
+        assert!(!serialized.contains('\u{202E}'));
+        assert!(!serialized.contains("secret.txt"));
+    }
+
+    // 3. Observation meta.json write failure MUST NOT block or fail formal worktree dispatch.
+    let (_wt_fx, wt_store, wt_dir, runner, status_ref) =
+        setup_linked_worktree_fixture("m38c-meta-fail");
+    let origin = OriginBinding::resolve(Some(ORIGIN_UUID)).unwrap();
+    let fail_run_id = RunId::new("m38c-meta-write-fail-01").unwrap();
+    // Pre-create meta.json as a directory so write_monitor_meta_once fails cleanly.
+    fs::create_dir_all(monitor_meta_path(&wt_store, &fail_run_id)).unwrap();
+
+    let req = parse_worktree_request(
+        json!({
+            "worktree": wt_dir.to_str().unwrap(),
+            "prompt": "Update lib.rs even when meta.json cannot be written",
+            "allowed": ["src/lib.rs"],
+            "timeout_secs": 120,
+            "task_code": "TASK-042-META-FAIL",
+            "task_title": "观测写入失败时正式交付不受影响"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let st_clone = Arc::clone(&status_ref);
+    let report = execute_worktree_with_git_deps(
+        &wt_store,
+        &origin,
+        fail_run_id.clone(),
+        &req,
+        MODEL,
+        &runner,
+        move |cwd, _, _| {
+            fs::write(cwd.join("src").join("lib.rs"), "pub fn v() -> u32 { 9 }\n").unwrap();
+            *st_clone.lock().unwrap() = b" M src/lib.rs\0".to_vec();
+            Ok((valid_worktree_ndjson(cwd), 0))
+        },
+        |_| TransportObservation::CleanExit,
+    )
+    .expect("formal worktree dispatch must succeed despite meta.json write failure");
+    assert_eq!(report.delivery_outcome, DeliveryOutcome::Success);
+    assert!(report.notification_accepted());
+    assert!(wait_until(Duration::from_secs(3), || {
+        !monitor_alive_lock_path(&wt_store, &fail_run_id).exists()
+    }));
+
+    let snap_fail = query_monitor_snapshot(&wt_store, DEFAULT_MONITOR_SNAPSHOT_LIMIT).unwrap();
+    let run_fail = snap_fail
+        .runs
+        .iter()
+        .find(|r| r.run_id == fail_run_id.as_str())
+        .unwrap();
+    assert_eq!(run_fail.formal_state, "awaiting_review");
+    assert_eq!(run_fail.display_status, DisplayStatus::AwaitingReview);
+    assert!(run_fail.sidecar_degraded);
+    assert_eq!(run_fail.task_code, None);
+    assert_eq!(run_fail.task_title, None);
+}
+
+#[test]
+fn m38c_monitor_session_and_web_snapshot_roundtrip_with_same_code_and_partial_fields() {
+    let fx = ScopedDir::new("m38c-web-rt");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+
+    let (r_both_1, _) = seed_sim_run_stage(
+        &store,
+        "m38c-web-both-1",
+        SimulationScenario::Correct,
+        "2026-04-01T12:00:00Z",
+        "delivered",
+    );
+    let (r_both_2, _) = seed_sim_run_stage(
+        &store,
+        "m38c-web-both-2",
+        SimulationScenario::Correct,
+        "2026-04-01T12:01:00Z",
+        "delivered",
+    );
+    let (r_code_only, _) = seed_sim_run_stage(
+        &store,
+        "m38c-web-code-only",
+        SimulationScenario::Correct,
+        "2026-04-01T12:02:00Z",
+        "delivered",
+    );
+    let (r_title_only, _) = seed_sim_run_stage(
+        &store,
+        "m38c-web-title-only",
+        SimulationScenario::Correct,
+        "2026-04-01T12:03:00Z",
+        "delivered",
+    );
+    let (r_none, _) = seed_sim_run_stage(
+        &store,
+        "m38c-web-none",
+        SimulationScenario::Correct,
+        "2026-04-01T12:04:00Z",
+        "delivered",
+    );
+
+    let cases: [(&RunId, Option<&str>, Option<&str>); 5] = [
+        (
+            &r_both_1.run_id,
+            Some("TASK-042-PTERN-M38C-METADATA-V1"),
+            Some("补齐业务任务编号与标题元数据"),
+        ),
+        (
+            &r_both_2.run_id,
+            Some("TASK-042-PTERN-M38C-METADATA-V1"),
+            Some("同编号独立运行二次派发"),
+        ),
+        (&r_code_only.run_id, Some("M38C_042.only"), None),
+        (&r_title_only.run_id, None, Some("仅含中文单行标题")),
+        (&r_none.run_id, None, None),
+    ];
+
+    for (rid, code, title) in cases {
+        let active = Gate::new();
+        let active_w = Arc::clone(&active);
+        let meta = MonitorMeta::new(
+            rid.clone(),
+            "worktree",
+            MonitorActor::sanitized("codex", "Codex", None),
+            MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+            Some("wt-linked".to_string()),
+            Some(&["src/monitor.rs".to_string()]),
+            Some(300),
+            Timestamp::new("2026-04-01T12:00:00Z").unwrap(),
+        )
+        .with_task_metadata(code.map(str::to_string), title.map(str::to_string));
+        let mut sess = MonitorSession::start_with_hooks(
+            &store,
+            meta,
+            MonitorSessionConfig::default(),
+            MonitorSessionHooks {
+                on_active: Some(Box::new(move || active_w.open())),
+                ..MonitorSessionHooks::default()
+            },
+        )
+        .expect("start monitor session");
+        let done = sess.completion_handle();
+        assert!(active.wait_timeout(Duration::from_secs(5)));
+        sess.finish(MonitorStage::FinishedSuccess);
+        assert!(done.wait_timeout(Duration::from_secs(5)));
+    }
+
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store.clone()),
+        MonitorServerConfig::default(),
+    )
+    .expect("bind local web server")
+    .spawn()
+    .expect("spawn local web server");
+    let (status_code, body) = http_get_local_snapshot(server.port());
+    server.shutdown();
+    server.join();
+    assert_eq!(status_code, 200);
+
+    let runs = body["snapshot"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 5);
+    for (rid, expected_code, expected_title) in cases {
+        let row = runs
+            .iter()
+            .find(|r| r["run_id"] == rid.as_str())
+            .expect("run present in web snapshot");
+        assert_eq!(row["sidecar_degraded"], false);
+        match expected_code {
+            Some(c) => assert_eq!(row["task_code"], c),
+            None => assert!(row.get("task_code").is_none()),
+        }
+        match expected_title {
+            Some(t) => assert_eq!(row["task_title"], t),
+            None => assert!(row.get("task_title").is_none()),
+        }
+    }
+}
+
+#[test]
+fn task_code_prefix_must_not_relax_shared_redaction() {
+    use pairtern::monitor::{is_valid_task_code, is_valid_task_title, sanitize_event_summary};
+    assert!(is_valid_task_code("TASK-042-PTERN-M38C-METADATA-V1"));
+    assert!(!is_valid_task_code("TASK-042-sk-live-canarysecret999"));
+    assert!(!is_valid_task_title("exampleghp_canarysecret999"));
+    assert!(!sanitize_event_summary("exampleghp_canarysecret999").contains("canarysecret999"));
 }

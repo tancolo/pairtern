@@ -780,3 +780,74 @@ fn v2_01_bare_monitor_routes_to_web_offline_stub_and_no_open_loopback_live() {
     assert_eq!(out_junc_cwd.status.code(), Some(1));
     let _ = fs::remove_dir(&junc_path);
 }
+
+#[test]
+fn m38c_monitor_snapshot_cli_and_help_expose_optional_task_metadata_without_altering_cli_mode() {
+    let fx = ScopedDir::new("m38c-cli-snap");
+    let store = fx.path().join("store");
+    let other_cwd = fx.path().join("cwd");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let run_tagged = seed_sim_fixture(&store, "m38c-cli-tagged-01", "2026-04-01T11:00:00Z", false);
+    let run_plain = seed_sim_fixture(&store, "m38c-cli-plain-01", "2026-04-01T10:00:00Z", false);
+
+    let meta_tagged = MonitorMeta::new(
+        run_tagged.clone(),
+        "worktree",
+        MonitorActor::sanitized("codex", "Codex", None),
+        MonitorActor::sanitized("gemini", "Gemini", Some("gemini-4-neon-high")),
+        Some("wt-a".to_string()),
+        Some(&["src/monitor.rs".to_string()]),
+        Some(300),
+        Timestamp::new("2026-04-01T11:00:00Z").unwrap(),
+    )
+    .with_task_metadata(
+        Some("TASK-042-PTERN-M38C-METADATA-V1".to_string()),
+        Some("补齐业务任务编号与中文标题".to_string()),
+    );
+    write_monitor_meta_once(&store, &meta_tagged).unwrap();
+
+    let meta_plain = MonitorMeta::new(
+        run_plain.clone(),
+        "worktree",
+        MonitorActor::sanitized("codex", "Codex", None),
+        MonitorActor::sanitized("gemini", "Gemini", Some("gemini-4-neon-high")),
+        Some("wt-b".to_string()),
+        Some(&["src/monitor.rs".to_string()]),
+        Some(300),
+        Timestamp::new("2026-04-01T10:00:00Z").unwrap(),
+    );
+    write_monitor_meta_once(&store, &meta_plain).unwrap();
+
+    let before = tree_digest_snapshot(&store);
+    let out = run_pairtern_no_thread(
+        &other_cwd,
+        &["--store-root", store.to_str().unwrap(), "monitor-snapshot"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(tree_digest_snapshot(&store), before);
+
+    let val: Value = serde_json::from_slice(&out.stdout).expect("valid monitor-snapshot JSON");
+    let runs = val["runs"].as_array().unwrap();
+    let j_tagged = runs
+        .iter()
+        .find(|r| r["run_id"] == run_tagged.as_str())
+        .unwrap();
+    assert_eq!(j_tagged["task_code"], "TASK-042-PTERN-M38C-METADATA-V1");
+    assert_eq!(j_tagged["task_title"], "补齐业务任务编号与中文标题");
+
+    let j_plain = runs
+        .iter()
+        .find(|r| r["run_id"] == run_plain.as_str())
+        .unwrap();
+    assert!(j_plain.get("task_code").is_none());
+    assert!(j_plain.get("task_title").is_none());
+
+    // `--help` documents optional explicit task_code and task_title for `handoff worktree`.
+    let help = run_pairtern_no_thread(&other_cwd, &["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("task_code"));
+    assert!(help_text.contains("task_title"));
+}

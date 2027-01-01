@@ -17,12 +17,29 @@ PairTern 观测模块为 Windows 个人开发者提供严格只读、厂商中�
 
 | 文件 | 模式与大小上限 | 说明 |
 | --- | --- | --- |
-| `meta.json` | `pairtern.monitor.meta.v1`，`<= 4096` 字节 | 建档后写一次，记录模式（`worktree`/`develop`/`bundle`）、编排端与执行端标签、安全工作区基名（纯提案留空）、`allowed_count`、最多 8 条安全相对路径预览、`timeout_secs` 与 `started_at`。 |
+| `meta.json` | `pairtern.monitor.meta.v1`，`<= 4096` 字节 | 建档后写一次，记录模式（`worktree`/`develop`/`bundle`）、编排端与执行端标签、安全工作区基名（纯提案留空）、可选显式业务任务编号 `task_code`（ASCII 字母数字开头，后续仅限字母数字及 `.`/`_`/`-`，至多 80 字节）与单行任务标题 `task_title`（支持中文，至多 120 字符且 360 UTF-8 字节）、`allowed_count`、最多 8 条安全相对路径预览、`timeout_secs` 与 `started_at`。无值时 JSON 省略，旧版 `meta.json` 保持直接可读。 |
 | `alive.lock` | Windows 安全 `OpenOptionsExt::share_mode(0)` 独占锁 | 严格由独立后台线程获取与释放（绝不阻塞正式调度线程，绝不清理工作树锁）。只读探测以 OS 错误 32 判定持锁（仅证明调度端存活，不推断执行端活跃）；仅当残留锁可打开且复核正式状态仍为 `created` 无交付时才提示疑似中断。 |
 | `live.json` | `pairtern.monitor.live.v1`，`< 16384` 字节 | 临时可降级观测（`untrusted_provisional: true`），记录单调阶段、观测步数、当前活动步、最多 15 条近期事件（每条 UTF-8 `<= 120` 字节）、截断与丢弃计数；采用同目录唯一临时文件原子替换。 |
 | `last_preflight_error.json` | `pairtern.monitor.preflight_error.v1`，`<= 2048` 字节（可选） | 仅当存在合法文件、使用白名单诊断码、在 10 分钟内且晚于最新正式建档时间时只读展示；CLI 预检失败保持严格零写入。 |
 
 读端严格校验根目录及其祖先、精确大小写组件名、常规文件属性、字节上限与跨 `run_id` 一致性，拒绝符号链接、联接点与重解析点，**绝不创建任何文件或目录**。损坏或异常侧车均安全降级，绝不影响正式状态。
+
+### 显式任务元数据（`task_code` / `task_title`）边界与调用示例
+
+- **显式传入、绝不推测**：`task_code` 与 `task_title` 仅在 `handoff worktree` 严格 JSON 请求中作为两个可独立省略的字符串字段接受，必须由生成/派发端显式传入；PairTern 绝不解析 `prompt`、工作树路径或 `run_id` 进行推测。其他入口（`handoff develop`、`handoff bundle`、`simulate`、`handoff start`）缺省不填，且不修改过往历史任务记录。
+- **严格校验与安全隔离**：启动前拒绝未知键、重复键、`null`/非字符串类型、空值或首尾空白、换行/控制/双向字符、超限输入、凭据敏感串、会话 UUID 与路径样式字符串（退出码 `2`、零写入）。读入不可信或损坏 `meta.json` 同样重新校验并安全降级（`sidecar_degraded: true`），绝不改变正式状态。
+- **纯观测标签**：`task_code` 与 `task_title` 经 `MonitorRunView` 暴露给 `monitor-snapshot` 与现有 Local Web `/api/snapshot`（无值时省略，不改变 `monitor --cli` 既有语义）；二者绝不作为关联键（同一 `task_code` 的多次运行仍按 `run_id` 独立展示），不影响工作树授权、任务绑定、模型输入、原会话、证据、裁决、通知或复核，也不在 `runs/<run_id>/` 新增文件。
+
+```powershell
+@{
+  worktree = $LinkedWorktree
+  prompt = "完成受限工作树修改并执行离线回归。"
+  allowed = @("src/monitor.rs", "tests/monitor.rs")
+  timeout_secs = 900
+  task_code = "TASK-042-PTERN-M38C-METADATA-V1"
+  task_title = "补齐业务任务编号与标题元数据"
+} | ConvertTo-Json -Depth 4 -Compress | ptern --store-root $PrivateStore handoff worktree
+```
 
 ## 命令行用法
 
