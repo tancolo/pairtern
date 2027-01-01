@@ -980,3 +980,194 @@ fn r3_known_store_invalidation_matrix_ab_empty_corrupt_evict_invalid_explicit_cw
     exp_srv.shutdown();
     exp_srv.join();
 }
+
+#[test]
+fn m38c_multi_root_api_detail_isolation_and_stale_token_rejection() {
+    use pairtern::monitor::{
+        MONITOR_DISPLAY_AUTHORITY, MONITOR_DISPLAY_SCHEMA, MonitorDisplayKind,
+    };
+    use pairtern::monitor_storage::monitor_display_path;
+
+    let fx = ScopedDir::new("m38c-multi-detail");
+    let home = fx.path().join("home");
+    let bare_cwd = fx.path().join("bare-cwd");
+    let store_a = fx.path().join("store-a");
+    let store_b = fx.path().join("store-b");
+    let store_c = fx.path().join("store-c");
+    for d in [&home, &bare_cwd, &store_a, &store_b, &store_c] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let rep_a = run_simulation(&store_a, SimulationScenario::Correct, None).unwrap();
+    let rep_b = run_simulation(&store_b, SimulationScenario::Correct, None).unwrap();
+    let rep_c = run_simulation(&store_c, SimulationScenario::Correct, None).unwrap();
+
+    // Seed bound display_task.json in store_a and store_b with distinct markers.
+    for (st, rid, marker) in [
+        (&store_a, &rep_a.run_id, "ROOT_A_DISPLAY_TEXT_111"),
+        (&store_b, &rep_b.run_id, "ROOT_B_DISPLAY_TEXT_222"),
+    ] {
+        let run_bytes = fs::read(
+            st.join(STORE_DIR_NAME)
+                .join(RUNS_DIR_NAME)
+                .join(rid.as_str())
+                .join(RUN_FILE),
+        )
+        .unwrap();
+        let run_val: Value = serde_json::from_slice(&run_bytes).unwrap();
+        let run_sha = compute_sha256_digest(&run_bytes);
+        let disp_path = monitor_display_path(st, rid, MonitorDisplayKind::Task);
+        fs::create_dir_all(disp_path.parent().unwrap()).unwrap();
+        fs::write(
+            &disp_path,
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": rid.as_str(),
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:05Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha.as_str(),
+                    "task_id": run_val["task_id"].as_str().unwrap(),
+                    "input_digest": run_val["input_digest"].as_str().unwrap()
+                },
+                "text": marker
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    register_known_store_sync(&home, &store_a).unwrap();
+    register_known_store_sync(&home, &store_b).unwrap();
+    register_known_store_sync(&home, &store_c).unwrap();
+
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::AutoCwd {
+            cwd: bare_cwd,
+            home_dir: Some(home.clone()),
+        },
+        MonitorServerConfig {
+            cache_ttl: Duration::from_secs(30),
+            ..MonitorServerConfig::default()
+        },
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let port = server.port();
+
+    let (st_list, _, body_list) = http_get(port, "/api/snapshot");
+    assert_eq!(st_list, 200);
+    let v_list: Value = serde_json::from_str(&body_list).unwrap();
+    let stores = v_list["known_stores"].as_array().unwrap();
+    let find_tok = |label: &str| -> String {
+        stores.iter().find(|s| s["label"] == label).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let tok_a = find_tok("store-a");
+    let tok_b = find_tok("store-b");
+    let tok_c = find_tok("store-c");
+
+    let snap_a_before = tree_digest_snapshot(&store_a);
+    let snap_b_before = tree_digest_snapshot(&store_b);
+    let snap_home_before = tree_digest_snapshot(&home);
+
+    // 1. Valid detail requests stay isolated per root.
+    let (st_aa, _, body_aa) = http_get(
+        port,
+        &format!("/api/detail?store={tok_a}&run={}&kind=task", rep_a.run_id),
+    );
+    assert_eq!(st_aa, 200);
+    assert!(body_aa.contains("ROOT_A_DISPLAY_TEXT_111"));
+    assert!(!body_aa.contains("ROOT_B_DISPLAY_TEXT_222"));
+
+    let (st_bb, _, body_bb) = http_get(
+        port,
+        &format!("/api/detail?store={tok_b}&run={}&kind=task", rep_b.run_id),
+    );
+    assert_eq!(st_bb, 200);
+    assert!(body_bb.contains("ROOT_B_DISPLAY_TEXT_222"));
+    assert!(!body_bb.contains("ROOT_A_DISPLAY_TEXT_111"));
+
+    // 2. Cross-root run probing MUST fail with 404 and zero cross-root leakage.
+    let (st_ab, _, body_ab) = http_get(
+        port,
+        &format!("/api/detail?store={tok_a}&run={}&kind=task", rep_b.run_id),
+    );
+    assert_eq!(st_ab, 404);
+    assert!(!body_ab.contains("ROOT_B_DISPLAY_TEXT_222"));
+    assert!(!body_ab.contains(rep_b.run_id.as_str()));
+
+    let (st_ba, _, body_ba) = http_get(
+        port,
+        &format!("/api/detail?store={tok_b}&run={}&kind=task", rep_a.run_id),
+    );
+    assert_eq!(st_ba, 404);
+    assert!(!body_ba.contains("ROOT_A_DISPLAY_TEXT_111"));
+
+    // Read-only invariant.
+    assert_eq!(tree_digest_snapshot(&store_a), snap_a_before);
+    assert_eq!(tree_digest_snapshot(&store_b), snap_b_before);
+    assert_eq!(tree_digest_snapshot(&home), snap_home_before);
+
+    // 3. Removing store_a from known_stores.json immediately invalidates tok_a on /api/detail.
+    write_known_stores_fixture(&home, &[&store_b, &store_c]);
+    let (st_a_stale, _, body_a_stale) = http_get(
+        port,
+        &format!("/api/detail?store={tok_a}&run={}&kind=task", rep_a.run_id),
+    );
+    assert_eq!(st_a_stale, 403);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_a_stale).unwrap()["error"],
+        "store_selection_invalid"
+    );
+    assert!(!body_a_stale.contains("ROOT_A_DISPLAY_TEXT_111"));
+
+    // 4. Deleting store_c on disk immediately rejects tok_c on /api/detail.
+    let (st_c_ok, _, _) = http_get(
+        port,
+        &format!("/api/detail?store={tok_c}&run={}&kind=task", rep_c.run_id),
+    );
+    assert_eq!(st_c_ok, 200);
+    fs::remove_dir_all(&store_c).unwrap();
+    let (st_c_gone, _, body_c_gone) = http_get(
+        port,
+        &format!("/api/detail?store={tok_c}&run={}&kind=task", rep_c.run_id),
+    );
+    assert_eq!(st_c_gone, 403);
+    assert!(!body_c_gone.contains(rep_c.run_id.as_str()));
+
+    // 5. Corrupt manifest rejects tok_b immediately on /api/detail without modifying manifest.
+    fs::write(known_stores_path(&home), b"{corrupt").unwrap();
+    let (st_b_corr, _, body_b_corr) = http_get(
+        port,
+        &format!("/api/detail?store={tok_b}&run={}&kind=task", rep_b.run_id),
+    );
+    assert_eq!(st_b_corr, 403);
+    assert!(!body_b_corr.contains("ROOT_B_DISPLAY_TEXT_222"));
+
+    server.shutdown();
+    server.join();
+
+    // 6. Explicit mode rejects foreign token on /api/detail.
+    let exp_srv = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store_a.clone()),
+        MonitorServerConfig::default(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let (st_exp_bad, _, body_exp_bad) = http_get(
+        exp_srv.port(),
+        &format!("/api/detail?store={tok_b}&run={}&kind=task", rep_a.run_id),
+    );
+    assert_eq!(st_exp_bad, 403);
+    assert!(!body_exp_bad.contains("ROOT_A_DISPLAY_TEXT_111"));
+    exp_srv.shutdown();
+    exp_srv.join();
+}

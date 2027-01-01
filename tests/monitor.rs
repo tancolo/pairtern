@@ -3581,3 +3581,1226 @@ fn task_code_prefix_must_not_relax_shared_redaction() {
     assert!(!is_valid_task_title("exampleghp_canarysecret999"));
     assert!(!sanitize_event_summary("exampleghp_canarysecret999").contains("canarysecret999"));
 }
+
+fn tree_digest_snapshot(root: &Path) -> std::collections::BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, String>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                out.insert(rel, "dir".to_string());
+                walk(base, &path, out);
+            } else if meta.is_file() && !meta.file_type().is_symlink() {
+                let bytes = fs::read(&path).unwrap();
+                out.insert(rel, compute_sha256_digest(&bytes).as_str().to_string());
+            } else {
+                out.insert(rel, "special".to_string());
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+fn seed_worktree_v2_run(
+    store: &Path,
+    run_id_str: &str,
+    created_at: &str,
+    file_count: usize,
+    decision: Option<ResolutionDecision>,
+    with_ack: bool,
+) -> (RunRecord, DeliveryRecord, Option<ResolutionRecord>) {
+    use pairtern::native::worktree::{
+        CHECK_GIT_LINKED_EQUIVALENT, CHECK_UTF8_NONEMPTY_NO_NUL, CHECK_WORKTREE_STABLE,
+        CheckSummary,
+    };
+    let run_id = RunId::new(run_id_str).unwrap();
+    let prompt_secret = "RAW_PROMPT_CANARY_DO_NOT_LEAK_9981";
+    let input_digest = compute_sha256_digest(prompt_secret.as_bytes());
+    let run = seed_run_record(store, &run_id, TASK, input_digest, created_at);
+
+    let mut changes = Vec::with_capacity(file_count);
+    let mut allowed = Vec::with_capacity(file_count);
+    for idx in 0..file_count {
+        let p = format!("src/mod_{idx:03}.rs");
+        let kind = if idx % 3 == 0 { "added" } else { "modified" };
+        allowed.push(p.clone());
+        changes.push(ChangedFileSummary {
+            path: p,
+            kind: kind.to_string(),
+            before_sha256: (kind == "modified").then(|| {
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string()
+            }),
+            after_sha256: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+        });
+    }
+    let ndjson = json!({
+        "event": "result",
+        "conversation_id": AGY_SESSION_UUID,
+        "result": {
+            "conversation_id": AGY_SESSION_UUID,
+            "status": "SUCCESS",
+            "response": "RAW_FINAL_ANSWER_CANARY_DO_NOT_LEAK_7744",
+            "finished_reason": "stop"
+        }
+    })
+    .to_string();
+    let native_observation =
+        extract_native_observation(&ndjson, StreamMetadataCounts::default(), 0);
+    let wt_summary = WorktreeDeliverySummary {
+        schema: WORKTREE_SUMMARY_SCHEMA_V2.to_string(),
+        worktree: r"D:\private\linked-secret-worktree-path".to_string(),
+        session: AGY_SESSION_UUID.to_string(),
+        model: MODEL.to_string(),
+        baseline_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        after_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .to_string(),
+        head_oid: Some(SAMPLE_HEAD_OID.to_string()),
+        allowed: allowed.clone(),
+        changes,
+        checks: vec![
+            CheckSummary {
+                name: CHECK_UTF8_NONEMPTY_NO_NUL.to_string(),
+                exit_code: 0,
+                passed: true,
+            },
+            CheckSummary {
+                name: CHECK_WORKTREE_STABLE.to_string(),
+                exit_code: 0,
+                passed: true,
+            },
+            CheckSummary {
+                name: CHECK_GIT_LINKED_EQUIVALENT.to_string(),
+                exit_code: 0,
+                passed: true,
+            },
+            CheckSummary {
+                name: "worker_self_reported_tests".to_string(),
+                exit_code: 0,
+                passed: true,
+            },
+        ],
+        note: "RAW_SUMMARY_NOTE_CANARY_DO_NOT_LEAK".to_string(),
+        native_observation,
+    };
+
+    let msg = MessageId::new("msg-wt-1").unwrap();
+    let art = DeliveryArtifact {
+        version: PROTOCOL_VERSION,
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        origin_thread_id: run.origin_thread_id.clone(),
+        message_id: msg.clone(),
+        input_digest: run.input_digest.clone(),
+        outcome: DeliveryOutcome::Success,
+        scenario_label: "development".to_string(),
+        produced_at: Timestamp::new(created_at).unwrap(),
+        payload: ArtifactPayload::Development(Submission {
+            prompt: prompt_secret.to_string(),
+            proposal: Some(Proposal {
+                text: serde_json::to_string(&wt_summary).unwrap(),
+                model: MODEL.to_string(),
+                total_tokens: Some(123),
+            }),
+            failure: None,
+            failure_details: None,
+        }),
+    };
+    let payload_digest = seed_artifact_file(store, &art);
+    let del = DeliveryRecord {
+        version: PROTOCOL_VERSION,
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        origin_thread_id: run.origin_thread_id.clone(),
+        input_digest: run.input_digest.clone(),
+        message_id: msg,
+        outcome: DeliveryOutcome::Success,
+        payload_digest,
+        delivered_at: Timestamp::new("2026-04-01T12:05:00Z").unwrap(),
+    };
+    fs::write(
+        seed_run_dir(store, &run.run_id).join(DELIVERY_FILE),
+        serde_json::to_vec_pretty(&del).unwrap(),
+    )
+    .unwrap();
+
+    let meta = MonitorMeta::new(
+        run.run_id.clone(),
+        "worktree",
+        MonitorActor::sanitized("codex", "Codex", Some("gpt-5")),
+        MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+        Some("wt-linked".to_string()),
+        Some(&allowed),
+        Some(900),
+        Timestamp::new(created_at).unwrap(),
+    )
+    .with_task_metadata(
+        Some("TASK-043-PTERN-M38C-DETAILS-V1".to_string()),
+        Some("只读详情数据与可选展示正文".to_string()),
+    );
+    write_monitor_meta_once(store, &meta).unwrap();
+
+    let res = decision.map(|dec| {
+        let _claim = seed_claim_record(store, &del, "2026-04-01T12:06:00Z");
+        let r = seed_resolution_record(
+            store,
+            &del,
+            dec,
+            "RAW_REVIEW_REASON_CANARY_DO_NOT_LEAK_5512",
+            "RAW_REVIEW_EVIDENCE_CANARY_DO_NOT_LEAK_6613",
+            "2026-04-01T12:07:00Z",
+        );
+        if with_ack {
+            let _ack = seed_ack_record(store, &r, "2026-04-01T12:08:00Z");
+        }
+        r
+    });
+    (run, del, res)
+}
+
+fn write_display_json(
+    store: &Path,
+    run_id: &RunId,
+    kind: pairtern::MonitorDisplayKind,
+    val: &serde_json::Value,
+) -> PathBuf {
+    let path = pairtern::monitor_storage::monitor_display_path(store, run_id, kind);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec_pretty(val).unwrap()).unwrap();
+    path
+}
+
+fn formal_record_sha256(store: &Path, run_id: &RunId, file_name: &str) -> String {
+    let p = store
+        .join(STORE_DIR_NAME)
+        .join(RUNS_DIR_NAME)
+        .join(run_id.as_str())
+        .join(file_name);
+    compute_sha256_digest(&fs::read(p).unwrap())
+        .as_str()
+        .to_string()
+}
+
+#[test]
+fn m38c_details_four_readonly_summaries_and_state_distinctions() {
+    use pairtern::development::{FAILURE_DETAILS_SCHEMA, FailureDetails};
+    use pairtern::monitor::{
+        DisplayCopyState, MAX_DETAIL_FILES, MONITOR_DETAIL_SCHEMA, MonitorDetailContentType,
+        MonitorDetailKind, MonitorDetailSource, query_monitor_run_detail_at,
+    };
+
+    let fx = ScopedDir::new("m38c-details-sum");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+
+    // 1. Created run (not delivered yet) with > 8 allowed paths.
+    let created_id = RunId::new("detail-created-01").unwrap();
+    let _created_run = seed_run_record(
+        &store,
+        &created_id,
+        TASK,
+        compute_sha256_digest(b"RAW_PROMPT_CREATED_SECRET"),
+        "2026-04-01T12:00:00Z",
+    );
+    let many_allowed: Vec<String> = (0..12).map(|i| format!("src/f{i}.rs")).collect();
+    let meta_created = MonitorMeta::new(
+        created_id.clone(),
+        "worktree",
+        MonitorActor::sanitized("codex", "Codex", Some("gpt-5")),
+        MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+        Some("wt-01".to_string()),
+        Some(&many_allowed),
+        Some(600),
+        Timestamp::new("2026-04-01T12:00:01Z").unwrap(),
+    )
+    .with_task_metadata(
+        Some("TASK-043-CREATED".to_string()),
+        Some("运行中任务摘要测试".to_string()),
+    );
+    write_monitor_meta_once(&store, &meta_created).unwrap();
+
+    // 2. Worktree v2 awaiting_review with MAX_DETAIL_FILES + 5 files (triggers truncation).
+    let (wt_run, _wt_del, _) = seed_worktree_v2_run(
+        &store,
+        "detail-wt-trunc-01",
+        "2026-04-01T12:01:00Z",
+        MAX_DETAIL_FILES + 5,
+        None,
+        false,
+    );
+
+    // 3. Worktree v2 completed (accepted + ack).
+    let (done_run, _, _) = seed_worktree_v2_run(
+        &store,
+        "detail-wt-done-01",
+        "2026-04-01T12:02:00Z",
+        3,
+        Some(ResolutionDecision::Accepted),
+        true,
+    );
+
+    // 4. Worktree v2 ack_pending (rejected, no ack).
+    let (ack_run, _, _) = seed_worktree_v2_run(
+        &store,
+        "detail-wt-ack-01",
+        "2026-04-01T12:03:00Z",
+        2,
+        Some(ResolutionDecision::Rejected),
+        false,
+    );
+
+    // 5. Failed delivery (Development FailureDetails).
+    let fail_id = RunId::new("detail-fail-01").unwrap();
+    let fail_prompt = "RAW_FAIL_PROMPT_CANARY";
+    let fail_run = seed_run_record(
+        &store,
+        &fail_id,
+        TASK,
+        compute_sha256_digest(fail_prompt.as_bytes()),
+        "2026-04-01T12:04:00Z",
+    );
+    let fail_msg = MessageId::new("msg-fail-1").unwrap();
+    let fail_art = DeliveryArtifact {
+        version: PROTOCOL_VERSION,
+        run_id: fail_run.run_id.clone(),
+        task_id: fail_run.task_id.clone(),
+        origin_thread_id: fail_run.origin_thread_id.clone(),
+        message_id: fail_msg.clone(),
+        input_digest: fail_run.input_digest.clone(),
+        outcome: DeliveryOutcome::Failure,
+        scenario_label: "development".to_string(),
+        produced_at: Timestamp::new("2026-04-01T12:04:05Z").unwrap(),
+        payload: ArtifactPayload::Development(Submission {
+            prompt: fail_prompt.to_string(),
+            proposal: None,
+            failure: Some("out_of_scope_change".to_string()),
+            failure_details: Some(FailureDetails {
+                schema: FAILURE_DETAILS_SCHEMA.to_string(),
+                stage: "scope_check".to_string(),
+                validated_session: Some(AGY_SESSION_UUID.to_string()),
+                offending_paths: vec!["Cargo.toml".to_string()],
+                offending_paths_truncated: false,
+                baseline_digest: None,
+                observed_digest: None,
+                incomplete: false,
+                detail_code: Some("unapproved_path_changed".to_string()),
+            }),
+        }),
+    };
+    let fail_digest = seed_artifact_file(&store, &fail_art);
+    let fail_del = DeliveryRecord {
+        version: PROTOCOL_VERSION,
+        run_id: fail_run.run_id.clone(),
+        task_id: fail_run.task_id.clone(),
+        origin_thread_id: fail_run.origin_thread_id.clone(),
+        input_digest: fail_run.input_digest.clone(),
+        message_id: fail_msg,
+        outcome: DeliveryOutcome::Failure,
+        payload_digest: fail_digest,
+        delivered_at: Timestamp::new("2026-04-01T12:04:06Z").unwrap(),
+    };
+    fs::write(
+        seed_run_dir(&store, &fail_id).join(DELIVERY_FILE),
+        serde_json::to_vec_pretty(&fail_del).unwrap(),
+    )
+    .unwrap();
+
+    // 6. Plain development proposal (non-worktree) -> files not_applicable, raw proposal never leaked.
+    let prop_id = RunId::new("detail-prop-01").unwrap();
+    let prop_prompt = "RAW_PROP_PROMPT_CANARY";
+    let prop_run = seed_run_record(
+        &store,
+        &prop_id,
+        TASK,
+        compute_sha256_digest(prop_prompt.as_bytes()),
+        "2026-04-01T12:05:00Z",
+    );
+    let prop_msg = MessageId::new("msg-prop-1").unwrap();
+    let prop_art = DeliveryArtifact {
+        version: PROTOCOL_VERSION,
+        run_id: prop_run.run_id.clone(),
+        task_id: prop_run.task_id.clone(),
+        origin_thread_id: prop_run.origin_thread_id.clone(),
+        message_id: prop_msg.clone(),
+        input_digest: prop_run.input_digest.clone(),
+        outcome: DeliveryOutcome::Success,
+        scenario_label: "development".to_string(),
+        produced_at: Timestamp::new("2026-04-01T12:05:05Z").unwrap(),
+        payload: ArtifactPayload::Development(Submission {
+            prompt: prop_prompt.to_string(),
+            proposal: Some(Proposal {
+                text: "RAW_PROPOSAL_BODY_CANARY_DO_NOT_LEAK".to_string(),
+                model: MODEL.to_string(),
+                total_tokens: Some(42),
+            }),
+            failure: None,
+            failure_details: None,
+        }),
+    };
+    let prop_digest = seed_artifact_file(&store, &prop_art);
+    let _prop_del = DeliveryRecord {
+        version: PROTOCOL_VERSION,
+        run_id: prop_run.run_id.clone(),
+        task_id: prop_run.task_id.clone(),
+        origin_thread_id: prop_run.origin_thread_id.clone(),
+        input_digest: prop_run.input_digest.clone(),
+        message_id: prop_msg,
+        outcome: DeliveryOutcome::Success,
+        payload_digest: prop_digest,
+        delivered_at: Timestamp::new("2026-04-01T12:05:06Z").unwrap(),
+    };
+    fs::write(
+        seed_run_dir(&store, &prop_id).join(DELIVERY_FILE),
+        serde_json::to_vec_pretty(&_prop_del).unwrap(),
+    )
+    .unwrap();
+
+    // 7. Missing artifact & corrupt artifact runs.
+    let (miss_run, _) = seed_sim_run_stage(
+        &store,
+        "detail-art-miss-01",
+        SimulationScenario::Correct,
+        "2026-04-01T12:06:00Z",
+        "delivered",
+    );
+    fs::remove_file(artifact_path(&store, &miss_run.run_id)).unwrap();
+
+    let (corrupt_art_run, _) = seed_sim_run_stage(
+        &store,
+        "detail-art-corrupt-01",
+        SimulationScenario::Correct,
+        "2026-04-01T12:07:00Z",
+        "delivered",
+    );
+    fs::write(artifact_path(&store, &corrupt_art_run.run_id), b"{corrupt").unwrap();
+
+    // 8. Inconsistent run (corrupt run.json).
+    let bad_id = RunId::new("detail-inconsistent-01").unwrap();
+    fs::write(seed_run_dir(&store, &bad_id).join(RUN_FILE), b"{broken").unwrap();
+
+    // 9. Corrupt meta.json run.
+    let (corrupt_meta_run, _) = seed_sim_run_stage(
+        &store,
+        "detail-meta-corrupt-01",
+        SimulationScenario::Correct,
+        "2026-04-01T12:08:00Z",
+        "created",
+    );
+    let cm_path = monitor_meta_path(&store, &corrupt_meta_run.run_id);
+    fs::create_dir_all(cm_path.parent().unwrap()).unwrap();
+    fs::write(&cm_path, b"{not-json").unwrap();
+
+    let before_tree = tree_digest_snapshot(&store);
+    let now = 1_775_045_400u64;
+
+    // Check 1: created run
+    let t_created =
+        query_monitor_run_detail_at(&store, &created_id, MonitorDetailKind::Task, now).unwrap();
+    assert_eq!(t_created.schema, MONITOR_DETAIL_SCHEMA);
+    assert_eq!(t_created.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(
+        t_created.content_source,
+        MonitorDetailSource::FormalAndMonitorMeta
+    );
+    assert_eq!(
+        t_created.content_timestamp.as_deref(),
+        Some("2026-04-01T12:00:01Z")
+    );
+    assert_eq!(t_created.display_copy.state, DisplayCopyState::Absent);
+    assert!(t_created.full_text.is_none());
+    let ts = t_created.task_summary.as_ref().unwrap();
+    assert_eq!(ts.task_code.as_deref(), Some("TASK-043-CREATED"));
+    assert_eq!(ts.task_title.as_deref(), Some("运行中任务摘要测试"));
+    assert_eq!(ts.executor.as_ref().unwrap().model.as_deref(), Some(MODEL));
+    assert_eq!(ts.timeout_secs, Some(600));
+    assert_eq!(ts.allowed_count, Some(12));
+    assert_eq!(ts.allowed_preview.len(), MAX_ALLOWED_PREVIEW);
+    assert!(ts.allowed_truncated);
+
+    for k in [
+        MonitorDetailKind::Delivery,
+        MonitorDetailKind::Files,
+        MonitorDetailKind::Review,
+    ] {
+        let d = query_monitor_run_detail_at(&store, &created_id, k, now).unwrap();
+        assert_eq!(d.content_type, MonitorDetailContentType::Unavailable);
+        assert_eq!(d.state_code, "not_delivered");
+        assert!(d.full_text.is_none());
+    }
+
+    // Check 2: worktree v2 truncation + delivery + review
+    let d_wt =
+        query_monitor_run_detail_at(&store, &wt_run.run_id, MonitorDetailKind::Delivery, now)
+            .unwrap();
+    assert_eq!(d_wt.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(d_wt.content_source, MonitorDetailSource::VerifiedArtifact);
+    assert_eq!(d_wt.state_code, "delivery_succeeded");
+    let ds = d_wt.delivery_summary.as_ref().unwrap();
+    assert!(ds.verified);
+    assert_eq!(ds.changed_file_count, Some(MAX_DETAIL_FILES + 5));
+    assert!(ds.self_reported_tests_are_not_acceptance);
+    // Worker self-reported test check MUST NOT be included in host_checks.
+    assert!(
+        ds.host_checks
+            .iter()
+            .all(|ck| ck.name != "worker_self_reported_tests")
+    );
+    assert_eq!(ds.host_checks.len(), 3);
+    let d_wt_json = serde_json::to_string(&d_wt).unwrap();
+    for canary in [
+        "RAW_PROMPT_CANARY",
+        "RAW_FINAL_ANSWER_CANARY",
+        "RAW_SUMMARY_NOTE_CANARY",
+        "linked-secret-worktree-path",
+        ORIGIN_UUID,
+        AGY_SESSION_UUID,
+    ] {
+        assert!(!d_wt_json.contains(canary), "leaked {canary}");
+    }
+
+    let f_wt =
+        query_monitor_run_detail_at(&store, &wt_run.run_id, MonitorDetailKind::Files, now).unwrap();
+    assert_eq!(f_wt.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(f_wt.content_source, MonitorDetailSource::VerifiedArtifact);
+    assert_eq!(f_wt.state_code, "ready");
+    assert!(!f_wt.display_copy.supported);
+    let fs_sum = f_wt.files_summary.as_ref().unwrap();
+    assert_eq!(fs_sum.total_files, MAX_DETAIL_FILES + 5);
+    assert_eq!(fs_sum.shown_files, MAX_DETAIL_FILES);
+    assert!(fs_sum.truncated);
+    assert_eq!(fs_sum.omitted_files, 5);
+    assert_eq!(fs_sum.max_files, MAX_DETAIL_FILES);
+    assert_eq!(fs_sum.files[0].path, "src/mod_000.rs");
+    assert_eq!(fs_sum.files[0].kind, "added");
+    assert_eq!(fs_sum.files[1].kind, "modified");
+
+    let r_wt = query_monitor_run_detail_at(&store, &wt_run.run_id, MonitorDetailKind::Review, now)
+        .unwrap();
+    assert_eq!(r_wt.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(r_wt.state_code, "not_reviewed");
+    let rs_wt = r_wt.review_summary.as_ref().unwrap();
+    assert!(!rs_wt.reviewed);
+    assert!(rs_wt.resolution_decision.is_none());
+    assert!(rs_wt.not_merged_by_default);
+    assert!(rs_wt.self_reported_tests_are_not_acceptance);
+
+    // Check 3 & 4: completed & ack_pending review boundaries + zero reason/evidence leak
+    let r_done =
+        query_monitor_run_detail_at(&store, &done_run.run_id, MonitorDetailKind::Review, now)
+            .unwrap();
+    assert_eq!(r_done.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(r_done.state_code, "completed");
+    let rs_done = r_done.review_summary.as_ref().unwrap();
+    assert!(rs_done.reviewed);
+    assert_eq!(rs_done.resolution_decision.as_deref(), Some("accepted"));
+    assert_eq!(rs_done.resolved_at.as_deref(), Some("2026-04-01T12:07:00Z"));
+    assert_eq!(
+        rs_done.acknowledged_at.as_deref(),
+        Some("2026-04-01T12:08:00Z")
+    );
+    assert!(!rs_done.verify_ack_only);
+    assert!(rs_done.not_merged_by_default);
+    assert!(rs_done.merge_boundary_note.contains("NOT imply merged"));
+    let r_done_json = serde_json::to_string(&r_done).unwrap();
+    assert!(!r_done_json.contains("RAW_REVIEW_REASON_CANARY"));
+    assert!(!r_done_json.contains("RAW_REVIEW_EVIDENCE_CANARY"));
+    assert!(!r_done_json.contains(ORIGIN_UUID));
+
+    let r_ack =
+        query_monitor_run_detail_at(&store, &ack_run.run_id, MonitorDetailKind::Review, now)
+            .unwrap();
+    assert_eq!(r_ack.state_code, "ack_pending");
+    let rs_ack = r_ack.review_summary.as_ref().unwrap();
+    assert!(rs_ack.verify_ack_only);
+    assert_eq!(rs_ack.resolution_decision.as_deref(), Some("rejected"));
+
+    // Check 5: failed delivery
+    let d_fail =
+        query_monitor_run_detail_at(&store, &fail_id, MonitorDetailKind::Delivery, now).unwrap();
+    assert_eq!(d_fail.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(d_fail.state_code, "delivery_failed");
+    let ds_fail = d_fail.delivery_summary.as_ref().unwrap();
+    assert_eq!(ds_fail.failure_stage.as_deref(), Some("scope_check"));
+    assert_eq!(
+        ds_fail.failure_code.as_deref(),
+        Some("unapproved_path_changed")
+    );
+    assert!(
+        !serde_json::to_string(&d_fail)
+            .unwrap()
+            .contains(AGY_SESSION_UUID)
+    );
+    assert!(
+        !serde_json::to_string(&d_fail)
+            .unwrap()
+            .contains(fail_prompt)
+    );
+
+    let f_fail =
+        query_monitor_run_detail_at(&store, &fail_id, MonitorDetailKind::Files, now).unwrap();
+    assert_eq!(f_fail.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(f_fail.state_code, "delivery_failed");
+
+    // Check 6: non-worktree proposal
+    let d_prop =
+        query_monitor_run_detail_at(&store, &prop_id, MonitorDetailKind::Delivery, now).unwrap();
+    assert_eq!(d_prop.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(
+        d_prop
+            .delivery_summary
+            .as_ref()
+            .unwrap()
+            .artifact_kind
+            .as_deref(),
+        Some("development_proposal")
+    );
+    let prop_json = serde_json::to_string(&d_prop).unwrap();
+    assert!(!prop_json.contains("RAW_PROPOSAL_BODY_CANARY"));
+    assert!(!prop_json.contains("RAW_PROP_PROMPT_CANARY"));
+
+    let f_prop =
+        query_monitor_run_detail_at(&store, &prop_id, MonitorDetailKind::Files, now).unwrap();
+    assert_eq!(f_prop.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(f_prop.state_code, "not_applicable");
+
+    // Check 7: missing vs corrupt artifact
+    let d_miss =
+        query_monitor_run_detail_at(&store, &miss_run.run_id, MonitorDetailKind::Delivery, now)
+            .unwrap();
+    assert_eq!(d_miss.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(d_miss.state_code, "artifact_missing");
+    let f_miss =
+        query_monitor_run_detail_at(&store, &miss_run.run_id, MonitorDetailKind::Files, now)
+            .unwrap();
+    assert_eq!(f_miss.state_code, "artifact_missing");
+
+    let d_corr = query_monitor_run_detail_at(
+        &store,
+        &corrupt_art_run.run_id,
+        MonitorDetailKind::Delivery,
+        now,
+    )
+    .unwrap();
+    assert_eq!(d_corr.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(d_corr.state_code, "artifact_corrupt");
+    let f_corr = query_monitor_run_detail_at(
+        &store,
+        &corrupt_art_run.run_id,
+        MonitorDetailKind::Files,
+        now,
+    )
+    .unwrap();
+    assert_eq!(f_corr.state_code, "artifact_corrupt");
+
+    // Check 8: inconsistent run
+    for k in [
+        MonitorDetailKind::Task,
+        MonitorDetailKind::Delivery,
+        MonitorDetailKind::Files,
+        MonitorDetailKind::Review,
+    ] {
+        let d = query_monitor_run_detail_at(&store, &bad_id, k, now).unwrap();
+        assert_eq!(d.content_type, MonitorDetailContentType::Unavailable);
+        assert_eq!(d.state_code, "inconsistent");
+    }
+
+    // Check 9: corrupt meta.json vs missing meta.json
+    let t_cm = query_monitor_run_detail_at(
+        &store,
+        &corrupt_meta_run.run_id,
+        MonitorDetailKind::Task,
+        now,
+    )
+    .unwrap();
+    assert_eq!(t_cm.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(t_cm.state_code, "metadata_corrupt");
+    assert_eq!(
+        t_cm.task_summary.as_ref().unwrap().metadata_status,
+        "corrupt"
+    );
+
+    let t_mm = query_monitor_run_detail_at(&store, &prop_id, MonitorDetailKind::Task, now).unwrap();
+    assert_eq!(t_mm.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(t_mm.state_code, "metadata_missing");
+    assert_eq!(
+        t_mm.task_summary.as_ref().unwrap().metadata_status,
+        "missing"
+    );
+
+    // Strictly read-only: store tree digest unchanged.
+    assert_eq!(tree_digest_snapshot(&store), before_tree);
+}
+
+#[test]
+fn m38c_details_display_copy_binding_stage_isolation_tampering_and_fallback() {
+    use pairtern::monitor::{
+        DisplayCopyState, MAX_MONITOR_DISPLAY_LINES, MAX_MONITOR_DISPLAY_TEXT_BYTES,
+        MONITOR_DISPLAY_AUTHORITY, MONITOR_DISPLAY_SCHEMA, MonitorDetailContentType,
+        MonitorDetailKind, MonitorDetailSource, MonitorDisplayKind, query_monitor_run_detail_at,
+    };
+    use pairtern::monitor_storage::monitor_display_path;
+
+    let fx = ScopedDir::new("m38c-display-copy");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    let now = 1_775_045_400u64;
+
+    // 1. Valid bound display copies for task, delivery, and review on a completed run.
+    let (done_run, done_del, done_res) = seed_worktree_v2_run(
+        &store,
+        "disp-valid-01",
+        "2026-04-01T12:00:00Z",
+        2,
+        Some(ResolutionDecision::Accepted),
+        true,
+    );
+    let done_res = done_res.unwrap();
+    let run_sha = formal_record_sha256(&store, &done_run.run_id, RUN_FILE);
+    let del_sha = formal_record_sha256(&store, &done_run.run_id, DELIVERY_FILE);
+    let res_sha = formal_record_sha256(&store, &done_run.run_id, RESOLUTION_FILE);
+
+    let task_doc = json!({
+        "schema": MONITOR_DISPLAY_SCHEMA,
+        "run_id": done_run.run_id.as_str(),
+        "kind": "task",
+        "authority": MONITOR_DISPLAY_AUTHORITY,
+        "prepared_by": "Codex",
+        "prepared_at": "2026-04-01T12:00:10Z",
+        "binding": {
+            "record_file": RUN_FILE,
+            "record_sha256": run_sha,
+            "task_id": done_run.task_id.as_str(),
+            "input_digest": done_run.input_digest.as_str()
+        },
+        "text": "TASK-043-PTERN-M38C-DETAILS-V1\n任务说明：展示只读详情。\n范围：src/monitor.rs"
+    });
+    write_display_json(
+        &store,
+        &done_run.run_id,
+        MonitorDisplayKind::Task,
+        &task_doc,
+    );
+
+    let del_doc = json!({
+        "schema": MONITOR_DISPLAY_SCHEMA,
+        "run_id": done_run.run_id.as_str(),
+        "kind": "delivery",
+        "authority": MONITOR_DISPLAY_AUTHORITY,
+        "prepared_by": "Codex",
+        "prepared_at": "2026-04-01T12:05:10Z",
+        "binding": {
+            "record_file": DELIVERY_FILE,
+            "record_sha256": del_sha,
+            "task_id": done_del.task_id.as_str(),
+            "input_digest": done_del.input_digest.as_str(),
+            "message_id": done_del.message_id.as_str(),
+            "payload_digest": done_del.payload_digest.as_str(),
+            "delivery_outcome": "success"
+        },
+        "text": "交付说明：已完成两处修改并通过离线构建。\n注意：自报测试非验收。"
+    });
+    write_display_json(
+        &store,
+        &done_run.run_id,
+        MonitorDisplayKind::Delivery,
+        &del_doc,
+    );
+
+    let rev_doc = json!({
+        "schema": MONITOR_DISPLAY_SCHEMA,
+        "run_id": done_run.run_id.as_str(),
+        "kind": "review",
+        "authority": MONITOR_DISPLAY_AUTHORITY,
+        "prepared_by": "Codex",
+        "prepared_at": "2026-04-01T12:07:10Z",
+        "binding": {
+            "record_file": RESOLUTION_FILE,
+            "record_sha256": res_sha,
+            "task_id": done_res.task_id.as_str(),
+            "input_digest": done_run.input_digest.as_str(),
+            "message_id": done_res.message_id.as_str(),
+            "payload_digest": done_res.payload_digest.as_str(),
+            "delivery_outcome": "success",
+            "resolution_decision": "accepted"
+        },
+        "text": "复核展示摘要：原会话已接受交付，当前仍未合并入主干。"
+    });
+    write_display_json(
+        &store,
+        &done_run.run_id,
+        MonitorDisplayKind::Review,
+        &rev_doc,
+    );
+
+    let before_valid = tree_digest_snapshot(&store);
+    for (kind, expected_ts, expected_text, expected_rec) in [
+        (
+            MonitorDetailKind::Task,
+            "2026-04-01T12:00:10Z",
+            "TASK-043-PTERN-M38C-DETAILS-V1\n任务说明：展示只读详情。\n范围：src/monitor.rs",
+            RUN_FILE,
+        ),
+        (
+            MonitorDetailKind::Delivery,
+            "2026-04-01T12:05:10Z",
+            "交付说明：已完成两处修改并通过离线构建。\n注意：自报测试非验收。",
+            DELIVERY_FILE,
+        ),
+        (
+            MonitorDetailKind::Review,
+            "2026-04-01T12:07:10Z",
+            "复核展示摘要：原会话已接受交付，当前仍未合并入主干。",
+            RESOLUTION_FILE,
+        ),
+    ] {
+        let d = query_monitor_run_detail_at(&store, &done_run.run_id, kind, now).unwrap();
+        assert_eq!(d.content_type, MonitorDetailContentType::FullText);
+        assert_eq!(d.content_source, MonitorDetailSource::DisplayCopy);
+        assert_eq!(d.content_timestamp.as_deref(), Some(expected_ts));
+        assert_eq!(d.display_copy.state, DisplayCopyState::Loaded);
+        assert!(d.display_copy.non_authoritative);
+        assert_eq!(d.display_copy.binding_record.as_deref(), Some(expected_rec));
+        assert_eq!(d.full_text.as_deref(), Some(expected_text));
+    }
+    assert_eq!(tree_digest_snapshot(&store), before_valid);
+
+    // Ensure runs/<run_id>/ contains ONLY canonical files (never display files).
+    let run_dir_names: Vec<String> = fs::read_dir(seed_run_dir(&store, &done_run.run_id))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(run_dir_names.iter().all(|n| !n.contains("display")));
+
+    // 2. Stage isolation: pre-planted display_delivery.json & display_review.json must NOT show early.
+    let early_id = RunId::new("disp-stage-early-01").unwrap();
+    let early_run = seed_run_record(
+        &store,
+        &early_id,
+        TASK,
+        compute_sha256_digest(b"early-prompt"),
+        "2026-04-01T12:10:00Z",
+    );
+    write_display_json(
+        &store,
+        &early_id,
+        MonitorDisplayKind::Delivery,
+        &json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": early_id.as_str(),
+            "kind": "delivery",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T12:10:05Z",
+            "binding": {
+                "record_file": DELIVERY_FILE,
+                "record_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "task_id": early_run.task_id.as_str(),
+                "input_digest": early_run.input_digest.as_str(),
+                "message_id": "msg-early",
+                "payload_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "delivery_outcome": "success"
+            },
+            "text": "PREPLANTED_DELIVERY_CANARY_MUST_NOT_SHOW"
+        }),
+    );
+    let d_early =
+        query_monitor_run_detail_at(&store, &early_id, MonitorDetailKind::Delivery, now).unwrap();
+    assert_eq!(d_early.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(d_early.display_copy.state, DisplayCopyState::BlockedStage);
+    assert!(d_early.full_text.is_none());
+    assert!(
+        !serde_json::to_string(&d_early)
+            .unwrap()
+            .contains("PREPLANTED_DELIVERY_CANARY")
+    );
+
+    // Pre-planted display_review.json during awaiting_review / review_claimed must NOT show!
+    let (unrev_run, unrev_del, _) = seed_worktree_v2_run(
+        &store,
+        "disp-unreviewed-01",
+        "2026-04-01T12:11:00Z",
+        1,
+        None,
+        false,
+    );
+    write_display_json(
+        &store,
+        &unrev_run.run_id,
+        MonitorDisplayKind::Review,
+        &json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": unrev_run.run_id.as_str(),
+            "kind": "review",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T12:11:10Z",
+            "binding": {
+                "record_file": RESOLUTION_FILE,
+                "record_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "task_id": unrev_del.task_id.as_str(),
+                "input_digest": unrev_run.input_digest.as_str(),
+                "message_id": unrev_del.message_id.as_str(),
+                "payload_digest": unrev_del.payload_digest.as_str(),
+                "delivery_outcome": "success",
+                "resolution_decision": "accepted"
+            },
+            "text": "PREPLANTED_REVIEW_CANARY_MUST_NOT_SHOW"
+        }),
+    );
+    let r_unrev =
+        query_monitor_run_detail_at(&store, &unrev_run.run_id, MonitorDetailKind::Review, now)
+            .unwrap();
+    assert_eq!(r_unrev.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(r_unrev.display_copy.state, DisplayCopyState::BlockedStage);
+    assert!(r_unrev.full_text.is_none());
+    assert!(
+        !serde_json::to_string(&r_unrev)
+            .unwrap()
+            .contains("PREPLANTED_REVIEW_CANARY")
+    );
+
+    // Delivery artifact tampered -> display_delivery.json MUST be blocked even if delivery.json sha matches!
+    let (tampered_art_run, tampered_art_del, _) = seed_worktree_v2_run(
+        &store,
+        "disp-tampered-art-01",
+        "2026-04-01T12:12:00Z",
+        1,
+        None,
+        false,
+    );
+    let ta_del_sha = formal_record_sha256(&store, &tampered_art_run.run_id, DELIVERY_FILE);
+    write_display_json(
+        &store,
+        &tampered_art_run.run_id,
+        MonitorDisplayKind::Delivery,
+        &json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": tampered_art_run.run_id.as_str(),
+            "kind": "delivery",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T12:12:10Z",
+            "binding": {
+                "record_file": DELIVERY_FILE,
+                "record_sha256": ta_del_sha,
+                "task_id": tampered_art_del.task_id.as_str(),
+                "input_digest": tampered_art_del.input_digest.as_str(),
+                "message_id": tampered_art_del.message_id.as_str(),
+                "payload_digest": tampered_art_del.payload_digest.as_str(),
+                "delivery_outcome": "success"
+            },
+            "text": "TAMPERED_ART_DISPLAY_CANARY"
+        }),
+    );
+    fs::write(artifact_path(&store, &tampered_art_run.run_id), b"{corrupt").unwrap();
+    let d_ta = query_monitor_run_detail_at(
+        &store,
+        &tampered_art_run.run_id,
+        MonitorDetailKind::Delivery,
+        now,
+    )
+    .unwrap();
+    assert_eq!(d_ta.content_type, MonitorDetailContentType::Unavailable);
+    assert_eq!(d_ta.state_code, "artifact_corrupt");
+    assert_eq!(d_ta.display_copy.state, DisplayCopyState::BlockedStage);
+    assert!(d_ta.full_text.is_none());
+    assert!(
+        !serde_json::to_string(&d_ta)
+            .unwrap()
+            .contains("TAMPERED_ART_DISPLAY_CANARY")
+    );
+
+    // 3. Comprehensive tampering & unsafe content fallback matrix on display_task.json.
+    let task_path = monitor_display_path(&store, &done_run.run_id, MonitorDisplayKind::Task);
+    let oversized_text = "a".repeat(MAX_MONITOR_DISPLAY_TEXT_BYTES + 16);
+    let too_many_lines = vec!["line"; MAX_MONITOR_DISPLAY_LINES + 2].join("\n");
+    let raw_cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "wrong_record_sha",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": done_run.run_id.as_str(),
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": "CANARY_BAD_SHA"
+            }))
+            .unwrap(),
+        ),
+        (
+            "wrong_run_id",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": "other-run-99",
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha,
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": "CANARY_WRONG_RUN"
+            }))
+            .unwrap(),
+        ),
+        (
+            "wrong_kind",
+            serde_json::to_vec(&del_doc).unwrap(),
+        ),
+        (
+            "wrong_authority",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": done_run.run_id.as_str(),
+                "kind": "task",
+                "authority": "authoritative",
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha,
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": "CANARY_BAD_AUTH"
+            }))
+            .unwrap(),
+        ),
+        (
+            "unknown_field",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": done_run.run_id.as_str(),
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha,
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": "CANARY_UNKNOWN_FIELD",
+                "extra": true
+            }))
+            .unwrap(),
+        ),
+        (
+            "duplicate_key",
+            format!(
+                r#"{{"schema":"{MONITOR_DISPLAY_SCHEMA}","run_id":"{}","kind":"task","authority":"{MONITOR_DISPLAY_AUTHORITY}","prepared_by":"Codex","prepared_at":"2026-04-01T12:00:10Z","binding":{{"record_file":"run.json","record_sha256":"{run_sha}","task_id":"{}","input_digest":"{}"}},"text":"ok","text":"CANARY_DUP"}}"#,
+                done_run.run_id.as_str(),
+                done_run.task_id.as_str(),
+                done_run.input_digest.as_str()
+            )
+            .into_bytes(),
+        ),
+        ("invalid_utf8", vec![0xFF, 0xFE, b'{', b'}']),
+        (
+            "utf8_bom",
+            [b"\xEF\xBB\xBF".as_slice(), &serde_json::to_vec(&task_doc).unwrap()].concat(),
+        ),
+        (
+            "nul_byte",
+            [&serde_json::to_vec(&task_doc).unwrap()[..], b"\0"].concat(),
+        ),
+        (
+            "oversized_file",
+            vec![b' '; (pairtern::MAX_MONITOR_DISPLAY_BYTES + 128) as usize],
+        ),
+        (
+            "oversized_text",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": done_run.run_id.as_str(),
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha,
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": oversized_text
+            }))
+            .unwrap(),
+        ),
+        (
+            "too_many_lines",
+            serde_json::to_vec(&json!({
+                "schema": MONITOR_DISPLAY_SCHEMA,
+                "run_id": done_run.run_id.as_str(),
+                "kind": "task",
+                "authority": MONITOR_DISPLAY_AUTHORITY,
+                "prepared_by": "Codex",
+                "prepared_at": "2026-04-01T12:00:10Z",
+                "binding": {
+                    "record_file": RUN_FILE,
+                    "record_sha256": run_sha,
+                    "task_id": done_run.task_id.as_str(),
+                    "input_digest": done_run.input_digest.as_str()
+                },
+                "text": too_many_lines
+            }))
+            .unwrap(),
+        ),
+    ];
+
+    for (name, bytes) in raw_cases {
+        fs::write(&task_path, bytes).unwrap();
+        let d = query_monitor_run_detail_at(&store, &done_run.run_id, MonitorDetailKind::Task, now)
+            .unwrap();
+        assert_eq!(
+            d.content_type,
+            MonitorDetailContentType::Summary,
+            "case={name}"
+        );
+        assert_eq!(
+            d.display_copy.state,
+            DisplayCopyState::FallbackInvalid,
+            "case={name}"
+        );
+        assert!(d.full_text.is_none(), "case={name}");
+        assert!(d.display_copy.rejection_code.is_some(), "case={name}");
+        assert!(
+            !serde_json::to_string(&d).unwrap().contains("CANARY_"),
+            "case={name} leaked canary"
+        );
+    }
+
+    // Unsafe content matrix (control chars, bidi, secrets, JWT, UUID, paths).
+    for (name, bad_text) in [
+        ("crlf", "line1\r\nline2"),
+        ("tab", "col1\tcol2"),
+        ("ansi", "hello \x1b[31mred\x1b[0m"),
+        ("bidi", "safe \u{202E}evil"),
+        ("replacement_char", "bad \u{FFFD} char"),
+        ("openai_key", "key sk-live-canarysecret999"),
+        ("task_prefix_plus_sk", "TASK-043-sk-live-canarysecret999"),
+        ("github_pat", "pat ghp_canarysecret999"),
+        ("bearer", "Authorization Bearer canary999"),
+        ("password", "password=canarysecret999"),
+        (
+            "jwt",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123456",
+        ),
+        ("uuid", &format!("session {ORIGIN_UUID}")),
+        ("codex_thread_env", "use CODEX_THREAD_ID here"),
+        ("win_path", r"see C:\Users\alice\secret.txt"),
+        ("posix_path", "read /etc/passwd now"),
+        ("traversal_path", "open ../secret.txt"),
+    ] {
+        let mut doc = task_doc.clone();
+        doc["text"] = json!(bad_text);
+        fs::write(&task_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let d = query_monitor_run_detail_at(&store, &done_run.run_id, MonitorDetailKind::Task, now)
+            .unwrap();
+        assert_eq!(
+            d.content_type,
+            MonitorDetailContentType::Summary,
+            "case={name}"
+        );
+        assert_eq!(
+            d.display_copy.state,
+            DisplayCopyState::FallbackInvalid,
+            "case={name}"
+        );
+        assert_eq!(
+            d.display_copy.rejection_code.as_deref(),
+            Some("unsafe_content"),
+            "case={name}"
+        );
+        assert!(d.full_text.is_none(), "case={name}");
+        assert!(!serde_json::to_string(&d).unwrap().contains("canary"));
+    }
+
+    // 4. Junction / reparse point rejection on monitor run dir.
+    let (junc_run, _, _) = seed_worktree_v2_run(
+        &store,
+        "disp-junc-01",
+        "2026-04-01T12:15:00Z",
+        1,
+        None,
+        false,
+    );
+    let target_dir = fx.path().join("junc-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let junc_sha = formal_record_sha256(&store, &junc_run.run_id, RUN_FILE);
+    fs::write(
+        target_dir.join(pairtern::monitor_storage::MONITOR_DISPLAY_TASK_FILE),
+        serde_json::to_vec(&json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": junc_run.run_id.as_str(),
+            "kind": "task",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T12:15:10Z",
+            "binding": {
+                "record_file": RUN_FILE,
+                "record_sha256": junc_sha,
+                "task_id": junc_run.task_id.as_str(),
+                "input_digest": junc_run.input_digest.as_str()
+            },
+            "text": "JUNCTION_CANARY_MUST_NOT_SHOW"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mon_dir = monitor_run_dir(&store, &junc_run.run_id);
+    fs::remove_dir_all(&mon_dir).unwrap();
+    let mk = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            mon_dir.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(mk.success());
+    let d_junc =
+        query_monitor_run_detail_at(&store, &junc_run.run_id, MonitorDetailKind::Task, now)
+            .unwrap();
+    assert_eq!(d_junc.content_type, MonitorDetailContentType::Summary);
+    assert_eq!(d_junc.display_copy.state, DisplayCopyState::FallbackInvalid);
+    assert_eq!(
+        d_junc.display_copy.rejection_code.as_deref(),
+        Some("unsafe_path")
+    );
+    assert!(d_junc.full_text.is_none());
+    assert!(
+        !serde_json::to_string(&d_junc)
+            .unwrap()
+            .contains("JUNCTION_CANARY")
+    );
+    let _ = fs::remove_dir(&mon_dir);
+}

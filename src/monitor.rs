@@ -11,31 +11,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::development::Submission;
-use crate::handoff::load_strict_verified_artifact;
+use crate::handoff::{HandoffError, load_strict_verified_artifact};
 use crate::monitor_storage::{
     LoadedMonitorSidecar, probe_alive_lock, read_last_preflight_error_readonly,
-    read_monitor_sidecar_readonly, verify_monitor_query_base_path,
+    read_monitor_display_readonly, read_monitor_sidecar_readonly,
+    read_verified_formal_record_digest_readonly, verify_monitor_query_base_path,
 };
 use crate::notification::{NotificationReceiptStatus, load_notification_records};
 use crate::observation::{
     is_secret_label, is_secret_token, redact_and_normalize_text, truncate_utf8_with_ellipsis,
 };
 use crate::protocol::{
-    AckRecord, ClaimRecord, DeliveryOutcome, DeliveryRecord, ProtocolError, ResolutionDecision,
-    ResolutionRecord, RunId, RunRecord, RunState, Timestamp, validate_run_id,
+    AckRecord, ClaimRecord, DeliveryOutcome, DeliveryRecord, Digest, MessageId, ProtocolError,
+    ResolutionDecision, ResolutionRecord, RunId, RunRecord, RunState, TaskId, Timestamp,
+    validate_run_id,
 };
 use crate::query::derive_run_status;
-use crate::simulation::{ArtifactPayload, SIMULATED_TASK_ID};
-use crate::storage::{RecordSlot, inspect_run_by_id, list_all_runs};
+use crate::simulation::{ArtifactPayload, SIMULATED_TASK_ID, is_valid_sha256_digest};
+use crate::storage::{
+    DELIVERY_FILE, RESOLUTION_FILE, RUN_FILE, RecordSlot, inspect_run_by_id, list_all_runs,
+};
+use crate::workflow::SimulationError;
 
 pub const MONITOR_META_SCHEMA: &str = "pairtern.monitor.meta.v1";
 pub const MONITOR_LIVE_SCHEMA: &str = "pairtern.monitor.live.v1";
 pub const MONITOR_SNAPSHOT_SCHEMA: &str = "pairtern.monitor.snapshot.v1";
 pub const MONITOR_PREFLIGHT_ERROR_SCHEMA: &str = "pairtern.monitor.preflight_error.v1";
+pub const MONITOR_DETAIL_SCHEMA: &str = "pairtern.monitor.detail.v1";
+pub const MONITOR_DISPLAY_SCHEMA: &str = "pairtern.monitor.display.v1";
+pub const MONITOR_DISPLAY_AUTHORITY: &str = "non_authoritative_display_copy";
 
 pub const MAX_MONITOR_META_BYTES: u64 = 4096;
 pub const MAX_MONITOR_LIVE_BYTES: u64 = 16_383;
 pub const MAX_PREFLIGHT_ERROR_BYTES: u64 = 2048;
+pub const MAX_MONITOR_DISPLAY_BYTES: u64 = 16_384;
+pub const MAX_MONITOR_DISPLAY_TEXT_BYTES: usize = 12_288;
+pub const MAX_MONITOR_DISPLAY_LINES: usize = 200;
+pub const MAX_DETAIL_FILES: usize = 64;
+pub const MAX_DETAIL_RESPONSE_BYTES: usize = 48 * 1024;
+
+const ALLOWED_HOST_CHECK_NAMES: &[&str] = &[
+    "changed_files_utf8_nonempty_no_nul",
+    "worktree_snapshot_stable",
+    "git_linked_worktree_equivalent",
+];
 
 pub const MAX_ALLOWED_PREVIEW: usize = 8;
 pub const MAX_CHANGED_FILES_PREVIEW: usize = 16;
@@ -2816,4 +2835,1871 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     (year, m as u32, d as u32)
+}
+
+fn deserialize_opt_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorDetailKind {
+    Task,
+    Delivery,
+    Files,
+    Review,
+}
+
+impl MonitorDetailKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "task" => Some(Self::Task),
+            "delivery" => Some(Self::Delivery),
+            "files" => Some(Self::Files),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Delivery => "delivery",
+            Self::Files => "files",
+            Self::Review => "review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorDisplayKind {
+    Task,
+    Delivery,
+    Review,
+}
+
+impl MonitorDisplayKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Delivery => "delivery",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn expected_record_file(self) -> &'static str {
+        match self {
+            Self::Task => RUN_FILE,
+            Self::Delivery => DELIVERY_FILE,
+            Self::Review => RESOLUTION_FILE,
+        }
+    }
+}
+
+/// Cryptographic and semantic binding linking a non-authoritative display copy under
+/// `.pairtern/monitor/<run_id>/display_<kind>.json` to its corresponding formal L0 record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorDisplayBinding {
+    pub record_file: String,
+    pub record_sha256: Digest,
+    pub task_id: TaskId,
+    pub input_digest: Digest,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_id: Option<MessageId>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payload_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delivery_outcome: Option<DeliveryOutcome>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolution_decision: Option<ResolutionDecision>,
+}
+
+/// Optional display-only full-text record explicitly prepared by a trusted local orchestrator
+/// under `<store_root>/.pairtern/monitor/<run_id>/display_<kind>.json`.
+///
+/// Strictly read-only for the monitor; never authoritative, never replaces formal records,
+/// and never bypasses claim/evidence boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorDisplayRecord {
+    pub schema: String,
+    pub run_id: RunId,
+    pub kind: MonitorDisplayKind,
+    pub authority: String,
+    pub prepared_by: String,
+    pub prepared_at: Timestamp,
+    pub binding: MonitorDisplayBinding,
+    pub text: String,
+}
+
+impl MonitorDisplayRecord {
+    pub fn validate_common(
+        &self,
+        expected_run_id: &RunId,
+        expected_kind: MonitorDisplayKind,
+    ) -> Result<(), &'static str> {
+        if self.schema != MONITOR_DISPLAY_SCHEMA {
+            return Err("unsupported_display_schema");
+        }
+        if &self.run_id != expected_run_id || !is_safe_display_run_id(self.run_id.as_str()) {
+            return Err("binding_mismatch");
+        }
+        if self.kind != expected_kind {
+            return Err("binding_mismatch");
+        }
+        if self.authority != MONITOR_DISPLAY_AUTHORITY {
+            return Err("invalid_authority");
+        }
+        if !is_valid_safe_label(&self.prepared_by, MAX_LABEL_BYTES) {
+            return Err("invalid_prepared_by");
+        }
+        if self.binding.record_file != expected_kind.expected_record_file() {
+            return Err("binding_mismatch");
+        }
+        if !is_valid_sha256_digest(&self.binding.record_sha256) {
+            return Err("binding_mismatch");
+        }
+        if !is_valid_display_text(&self.text) {
+            return Err("unsafe_content");
+        }
+        Ok(())
+    }
+
+    pub fn validate_task_binding(
+        &self,
+        run: &RunRecord,
+        run_record_sha256: &Digest,
+    ) -> Result<(), &'static str> {
+        self.validate_common(&run.run_id, MonitorDisplayKind::Task)?;
+        if &self.binding.record_sha256 != run_record_sha256
+            || self.binding.task_id != run.task_id
+            || self.binding.input_digest != run.input_digest
+            || self.binding.message_id.is_some()
+            || self.binding.payload_digest.is_some()
+            || self.binding.delivery_outcome.is_some()
+            || self.binding.resolution_decision.is_some()
+        {
+            return Err("binding_mismatch");
+        }
+        Ok(())
+    }
+
+    pub fn validate_delivery_binding(
+        &self,
+        run: &RunRecord,
+        delivery: &DeliveryRecord,
+        verified_artifact_digest: &Digest,
+        delivery_record_sha256: &Digest,
+    ) -> Result<(), &'static str> {
+        self.validate_common(&run.run_id, MonitorDisplayKind::Delivery)?;
+        if &self.binding.record_sha256 != delivery_record_sha256
+            || self.binding.task_id != delivery.task_id
+            || self.binding.input_digest != delivery.input_digest
+            || self.binding.message_id.as_ref() != Some(&delivery.message_id)
+            || self.binding.payload_digest.as_ref() != Some(&delivery.payload_digest)
+            || self.binding.payload_digest.as_ref() != Some(verified_artifact_digest)
+            || self.binding.delivery_outcome != Some(delivery.outcome)
+            || self.binding.resolution_decision.is_some()
+        {
+            return Err("binding_mismatch");
+        }
+        Ok(())
+    }
+
+    pub fn validate_review_binding(
+        &self,
+        run: &RunRecord,
+        delivery: &DeliveryRecord,
+        resolution: &ResolutionRecord,
+        resolution_record_sha256: &Digest,
+    ) -> Result<(), &'static str> {
+        self.validate_common(&run.run_id, MonitorDisplayKind::Review)?;
+        if &self.binding.record_sha256 != resolution_record_sha256
+            || self.binding.task_id != resolution.task_id
+            || self.binding.input_digest != run.input_digest
+            || self.binding.message_id.as_ref() != Some(&resolution.message_id)
+            || self.binding.payload_digest.as_ref() != Some(&resolution.payload_digest)
+            || self.binding.delivery_outcome != Some(delivery.outcome)
+            || self.binding.delivery_outcome != Some(resolution.delivery_outcome)
+            || self.binding.resolution_decision != Some(resolution.decision)
+        {
+            return Err("binding_mismatch");
+        }
+        Ok(())
+    }
+}
+
+fn mask_business_task_prefix(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_word_start
+            && text[i..].starts_with("TASK-")
+            && bytes.get(i + 5).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            out.push_str("T_K-");
+            i += 5;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strictly validates non-authoritative plain-text display copy content.
+///
+/// Allows multi-line UTF-8 text with LF (`\n`) line breaks only, within strict byte and line
+/// bounds. Rejects CR (`\r`), tabs, NUL, ANSI/C0/C1 control characters, Unicode bidi/line
+/// separators, BOM/replacement characters, credentials/secret patterns, JWTs, UUIDs,
+/// `CODEX_THREAD_ID`, and unsafe local/absolute/traversal path patterns.
+pub fn is_valid_display_text(text: &str) -> bool {
+    if text.trim().is_empty()
+        || text.len() > MAX_MONITOR_DISPLAY_TEXT_BYTES
+        || text.lines().count() > MAX_MONITOR_DISPLAY_LINES
+    {
+        return false;
+    }
+    for ch in text.chars() {
+        if ch == '\n' {
+            continue;
+        }
+        if is_control_or_bidi(ch) || matches!(ch, '\u{FEFF}' | '\u{FFFD}') {
+            return false;
+        }
+    }
+    if text.to_ascii_lowercase().contains("codex_thread_id") {
+        return false;
+    }
+    if contains_uuid_pattern(text)
+        || contains_embedded_jwt(text)
+        || contains_unsafe_path_pattern(text)
+    {
+        return false;
+    }
+    let masked = mask_business_task_prefix(text);
+    !contains_secret_pattern(&masked)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorDetailContentType {
+    FullText,
+    Summary,
+    Unavailable,
+}
+
+impl MonitorDetailContentType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullText => "full_text",
+            Self::Summary => "summary",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorDetailSource {
+    DisplayCopy,
+    FormalAndMonitorMeta,
+    FormalRecord,
+    VerifiedArtifact,
+    Unavailable,
+}
+
+impl MonitorDetailSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DisplayCopy => "display_copy",
+            Self::FormalAndMonitorMeta => "formal_and_monitor_meta",
+            Self::FormalRecord => "formal_record",
+            Self::VerifiedArtifact => "verified_artifact",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayCopyState {
+    Loaded,
+    Absent,
+    FallbackInvalid,
+    BlockedStage,
+    NotSupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorDisplayCopyStatus {
+    pub supported: bool,
+    pub state: DisplayCopyState,
+    pub non_authoritative: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_record: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<String>,
+}
+
+impl MonitorDisplayCopyStatus {
+    fn not_supported() -> Self {
+        Self {
+            supported: false,
+            state: DisplayCopyState::NotSupported,
+            non_authoritative: true,
+            prepared_by: None,
+            prepared_at: None,
+            binding_record: None,
+            rejection_code: None,
+        }
+    }
+
+    fn blocked_stage(code: &'static str) -> Self {
+        Self {
+            supported: true,
+            state: DisplayCopyState::BlockedStage,
+            non_authoritative: true,
+            prepared_by: None,
+            prepared_at: None,
+            binding_record: None,
+            rejection_code: Some(code.to_string()),
+        }
+    }
+
+    fn absent() -> Self {
+        Self {
+            supported: true,
+            state: DisplayCopyState::Absent,
+            non_authoritative: true,
+            prepared_by: None,
+            prepared_at: None,
+            binding_record: None,
+            rejection_code: None,
+        }
+    }
+
+    fn fallback_invalid(code: &'static str) -> Self {
+        Self {
+            supported: true,
+            state: DisplayCopyState::FallbackInvalid,
+            non_authoritative: true,
+            prepared_by: None,
+            prepared_at: None,
+            binding_record: None,
+            rejection_code: Some(code.to_string()),
+        }
+    }
+
+    fn loaded(rec: &MonitorDisplayRecord) -> Self {
+        Self {
+            supported: true,
+            state: DisplayCopyState::Loaded,
+            non_authoritative: true,
+            prepared_by: Some(rec.prepared_by.clone()),
+            prepared_at: Some(rec.prepared_at.as_str().to_string()),
+            binding_record: Some(rec.binding.record_file.clone()),
+            rejection_code: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeKindCounts {
+    pub added: usize,
+    pub modified: usize,
+    pub deleted: usize,
+    pub other: usize,
+}
+
+impl ChangeKindCounts {
+    fn record(&mut self, kind: &str) {
+        match kind {
+            "added" => self.added = self.added.saturating_add(1),
+            "modified" => self.modified = self.modified.saturating_add(1),
+            "deleted" => self.deleted = self.deleted.saturating_add(1),
+            _ => self.other = self.other.saturating_add(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCheckFact {
+    pub name: String,
+    pub exit_code: i32,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDetailSummary {
+    pub run_id: String,
+    pub source: String,
+    pub mode: String,
+    pub formal_state: String,
+    pub display_status: DisplayStatus,
+    pub metadata_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<MonitorActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<MonitorActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_preview: Vec<String>,
+    pub allowed_truncated: bool,
+    pub sidecar_degraded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryDetailSummary {
+    pub formal_state: String,
+    pub display_status: DisplayStatus,
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kind_counts: Option<ChangeKindCounts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files_preview: Vec<String>,
+    #[serde(default)]
+    pub changed_files_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_unknown_exit_code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mutation_after_last_command: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_checks: Vec<HostCheckFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_incomplete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_paths_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationSummary>,
+    pub self_reported_tests_are_not_acceptance: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailFileEntry {
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesDetailSummary {
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    pub total_files: usize,
+    pub shown_files: usize,
+    pub truncated: bool,
+    pub omitted_files: usize,
+    pub max_files: usize,
+    pub omitted_unsafe_files: usize,
+    pub kind_counts: ChangeKindCounts,
+    pub files: Vec<DetailFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDetailSummary {
+    pub formal_state: String,
+    pub display_status: DisplayStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_outcome: Option<String>,
+    pub reviewed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at: Option<String>,
+    pub next_actor: NextActor,
+    pub verify_ack_only: bool,
+    pub pending_action: String,
+    pub merge_boundary_note: String,
+    pub not_merged_by_default: bool,
+    pub self_reported_tests_are_not_acceptance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<NotificationSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorRunDetail {
+    pub schema: String,
+    pub run_id: String,
+    pub kind: MonitorDetailKind,
+    pub content_type: MonitorDetailContentType,
+    pub content_source: MonitorDetailSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_timestamp: Option<String>,
+    pub state_code: String,
+    pub state_note: String,
+    pub display_copy: MonitorDisplayCopyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<TaskDetailSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_summary: Option<DeliveryDetailSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_summary: Option<FilesDetailSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_summary: Option<ReviewDetailSummary>,
+}
+
+struct ExtractedWorktreeFacts {
+    artifact_kind: &'static str,
+    total_files: usize,
+    safe_files: Vec<DetailFileEntry>,
+    omitted_unsafe_files: usize,
+    kind_counts: ChangeKindCounts,
+    host_checks: Vec<HostCheckFact>,
+    command_count: Option<usize>,
+    has_unknown_exit_code: Option<bool>,
+    file_mutation_after_last_command: Option<bool>,
+}
+
+#[cfg(windows)]
+fn extract_verified_worktree_facts(sub: &Submission) -> Option<ExtractedWorktreeFacts> {
+    use crate::native::worktree::{ParsedWorktreeSummary, parse_worktree_summary};
+    let proposal = sub.proposal.as_ref()?;
+    match parse_worktree_summary(&proposal.text) {
+        Ok(ParsedWorktreeSummary::V2(v2)) => {
+            let mut safe_files = Vec::new();
+            let mut omitted_unsafe_files = 0usize;
+            let mut kind_counts = ChangeKindCounts::default();
+            for c in &v2.changes {
+                let safe_kind = sanitize_safe_code(&c.kind, MAX_LABEL_BYTES, "unknown");
+                kind_counts.record(&safe_kind);
+                if is_safe_relative_path(&c.path) {
+                    safe_files.push(DetailFileEntry {
+                        path: c.path.clone(),
+                        kind: safe_kind,
+                    });
+                } else {
+                    omitted_unsafe_files = omitted_unsafe_files.saturating_add(1);
+                }
+            }
+            let host_checks = v2
+                .checks
+                .iter()
+                .filter(|ck| ALLOWED_HOST_CHECK_NAMES.contains(&ck.name.as_str()))
+                .map(|ck| HostCheckFact {
+                    name: ck.name.clone(),
+                    exit_code: ck.exit_code,
+                    passed: ck.passed,
+                })
+                .collect();
+            Some(ExtractedWorktreeFacts {
+                artifact_kind: "worktree_v2",
+                total_files: v2.changes.len(),
+                safe_files,
+                omitted_unsafe_files,
+                kind_counts,
+                host_checks,
+                command_count: Some(v2.native_observation.total_command_steps),
+                has_unknown_exit_code: Some(v2.native_observation.has_unknown_exit_code),
+                file_mutation_after_last_command: Some(
+                    v2.native_observation.file_mutation_after_last_command,
+                ),
+            })
+        }
+        Ok(ParsedWorktreeSummary::V1(v1)) => {
+            let mut safe_files = Vec::new();
+            let mut omitted_unsafe_files = 0usize;
+            let mut kind_counts = ChangeKindCounts::default();
+            for c in &v1.changes {
+                let safe_kind = sanitize_safe_code(&c.kind, MAX_LABEL_BYTES, "unknown");
+                kind_counts.record(&safe_kind);
+                if is_safe_relative_path(&c.path) {
+                    safe_files.push(DetailFileEntry {
+                        path: c.path.clone(),
+                        kind: safe_kind,
+                    });
+                } else {
+                    omitted_unsafe_files = omitted_unsafe_files.saturating_add(1);
+                }
+            }
+            let host_checks = v1
+                .checks
+                .iter()
+                .filter(|ck| ALLOWED_HOST_CHECK_NAMES.contains(&ck.name.as_str()))
+                .map(|ck| HostCheckFact {
+                    name: ck.name.clone(),
+                    exit_code: ck.exit_code,
+                    passed: ck.passed,
+                })
+                .collect();
+            Some(ExtractedWorktreeFacts {
+                artifact_kind: "worktree_v1",
+                total_files: v1.changes.len(),
+                safe_files,
+                omitted_unsafe_files,
+                kind_counts,
+                host_checks,
+                command_count: None,
+                has_unknown_exit_code: None,
+                file_mutation_after_last_command: None,
+            })
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_verified_worktree_facts(sub: &Submission) -> Option<ExtractedWorktreeFacts> {
+    let proposal = sub.proposal.as_ref()?;
+    let val = serde_json::from_str::<serde_json::Value>(&proposal.text).ok()?;
+    let schema = val.get("schema").and_then(serde_json::Value::as_str)?;
+    let artifact_kind = match schema {
+        "pairtern.worktree.summary.v2" => "worktree_v2",
+        "pairtern.worktree.summary.v1" => "worktree_v1",
+        _ => return None,
+    };
+    let changes = val.get("changes").and_then(serde_json::Value::as_array)?;
+    let mut safe_files = Vec::new();
+    let mut omitted_unsafe_files = 0usize;
+    let mut kind_counts = ChangeKindCounts::default();
+    for c in changes {
+        let raw_kind = c
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let safe_kind = sanitize_safe_code(raw_kind, MAX_LABEL_BYTES, "unknown");
+        kind_counts.record(&safe_kind);
+        if let Some(p) = c.get("path").and_then(serde_json::Value::as_str)
+            && is_safe_relative_path(p)
+        {
+            safe_files.push(DetailFileEntry {
+                path: p.to_string(),
+                kind: safe_kind,
+            });
+        } else {
+            omitted_unsafe_files = omitted_unsafe_files.saturating_add(1);
+        }
+    }
+    let mut host_checks = Vec::new();
+    if let Some(checks) = val.get("checks").and_then(serde_json::Value::as_array) {
+        for ck in checks {
+            if let (Some(name), Some(exit_code), Some(passed)) = (
+                ck.get("name").and_then(serde_json::Value::as_str),
+                ck.get("exit_code")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+                ck.get("passed").and_then(serde_json::Value::as_bool),
+            ) && ALLOWED_HOST_CHECK_NAMES.contains(&name)
+            {
+                host_checks.push(HostCheckFact {
+                    name: name.to_string(),
+                    exit_code,
+                    passed,
+                });
+            }
+        }
+    }
+    let (command_count, has_unknown_exit_code, file_mutation_after_last_command) =
+        if artifact_kind == "worktree_v2" {
+            let obs = val.get("native_observation");
+            (
+                obs.and_then(|o| o.get("total_command_steps"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok()),
+                obs.and_then(|o| o.get("has_unknown_exit_code"))
+                    .and_then(serde_json::Value::as_bool),
+                obs.and_then(|o| o.get("file_mutation_after_last_command"))
+                    .and_then(serde_json::Value::as_bool),
+            )
+        } else {
+            (None, None, None)
+        };
+    Some(ExtractedWorktreeFacts {
+        artifact_kind,
+        total_files: changes.len(),
+        safe_files,
+        omitted_unsafe_files,
+        kind_counts,
+        host_checks,
+        command_count,
+        has_unknown_exit_code,
+        file_mutation_after_last_command,
+    })
+}
+
+/// Queries strictly read-only detail for a single run and detail kind (`task`, `delivery`,
+/// `files`, or `review`).
+///
+/// Always binds to formal L0 records on disk, never writes any files, never reads raw prompts,
+/// answers, review reasons/evidence, credentials, or arbitrary local paths, and falls back
+/// cleanly to read-only summaries whenever optional display copies are absent, stage-blocked,
+/// tampered, or invalid.
+pub fn query_monitor_run_detail(
+    base_path: &Path,
+    run_id: &RunId,
+    kind: MonitorDetailKind,
+) -> Result<MonitorRunDetail, ProtocolError> {
+    let now_secs = current_utc_unix_secs().unwrap_or(SYNTHETIC_FALLBACK_UNIX_SECS);
+    query_monitor_run_detail_at(base_path, run_id, kind, now_secs)
+}
+
+pub fn query_monitor_run_detail_at(
+    base_path: &Path,
+    run_id: &RunId,
+    kind: MonitorDetailKind,
+    now_unix_secs: u64,
+) -> Result<MonitorRunDetail, ProtocolError> {
+    if !is_safe_display_run_id(run_id.as_str()) {
+        return Err(ProtocolError::InvalidIdentifier {
+            field: "run_id",
+            reason: "run_id is not safe for monitor detail display".to_string(),
+        });
+    }
+    if !verify_monitor_query_base_path(base_path)? {
+        return Err(ProtocolError::RunNotFound {
+            run_id: run_id.to_string(),
+        });
+    }
+
+    let raw = inspect_run_by_id(base_path, run_id)?;
+    let mut run_record = match &raw.run {
+        RecordSlot::Present(r) => Some(r.clone()),
+        _ => None,
+    };
+    let mut delivery_record = match &raw.delivery {
+        RecordSlot::Present(d) => Some(d.clone()),
+        _ => None,
+    };
+    let mut claim_record = match &raw.claim {
+        RecordSlot::Present(c) => Some(c.clone()),
+        _ => None,
+    };
+    let mut resolution_record = match &raw.resolution {
+        RecordSlot::Present(r) => Some(r.clone()),
+        _ => None,
+    };
+    let mut ack_record = match &raw.ack {
+        RecordSlot::Present(a) => Some(a.clone()),
+        _ => None,
+    };
+    let mut status = derive_run_status(raw);
+
+    let sidecar = read_monitor_sidecar_readonly(base_path, run_id);
+    let mut liveness = sidecar.liveness;
+    if status.state == RunState::Created
+        && liveness == LivenessState::StaleLock
+        && let Ok(fresh_raw) = inspect_run_by_id(base_path, run_id)
+    {
+        let fresh_run = match &fresh_raw.run {
+            RecordSlot::Present(r) => Some(r.clone()),
+            _ => None,
+        };
+        let fresh_delivery = match &fresh_raw.delivery {
+            RecordSlot::Present(d) => Some(d.clone()),
+            _ => None,
+        };
+        let fresh_claim = match &fresh_raw.claim {
+            RecordSlot::Present(c) => Some(c.clone()),
+            _ => None,
+        };
+        let fresh_resolution = match &fresh_raw.resolution {
+            RecordSlot::Present(r) => Some(r.clone()),
+            _ => None,
+        };
+        let fresh_ack = match &fresh_raw.ack {
+            RecordSlot::Present(a) => Some(a.clone()),
+            _ => None,
+        };
+        let fresh_status = derive_run_status(fresh_raw);
+        if fresh_status.state != RunState::Created {
+            run_record = fresh_run;
+            delivery_record = fresh_delivery;
+            claim_record = fresh_claim;
+            resolution_record = fresh_resolution;
+            ack_record = fresh_ack;
+            status = fresh_status;
+        } else {
+            liveness = probe_alive_lock(base_path, run_id);
+        }
+    }
+
+    let created_at_unix = run_record
+        .as_ref()
+        .and_then(|r| parse_rfc3339_unix_secs(r.created_at.as_str()));
+    let (display_status, next_actor, _, _) = derive_display_status(
+        &status,
+        liveness,
+        sidecar.meta.as_ref(),
+        sidecar.live.as_ref(),
+        created_at_unix,
+        now_unix_secs,
+    );
+
+    let is_simulation = status
+        .task_id
+        .as_ref()
+        .is_some_and(|t| t.as_str() == SIMULATED_TASK_ID);
+    let (run_source, run_mode) = if let Some(meta) = &sidecar.meta {
+        ("monitored".to_string(), meta.mode.clone())
+    } else if is_simulation {
+        ("simulation".to_string(), "simulation".to_string())
+    } else {
+        ("formal_only".to_string(), "unknown".to_string())
+    };
+
+    let notification = match (run_record.as_ref(), delivery_record.as_ref()) {
+        (Some(run_rec), Some(del_rec)) => {
+            inspect_notification_summary(base_path, run_id, run_rec, del_rec)
+        }
+        _ => None,
+    };
+
+    match kind {
+        MonitorDetailKind::Task => Ok(build_task_detail(
+            base_path,
+            run_id,
+            &status,
+            display_status,
+            run_source,
+            run_mode,
+            run_record.as_ref(),
+            &sidecar,
+        )),
+        MonitorDetailKind::Delivery => Ok(build_delivery_detail(
+            base_path,
+            run_id,
+            &status,
+            display_status,
+            run_record.as_ref(),
+            delivery_record.as_ref(),
+            notification,
+        )),
+        MonitorDetailKind::Files => Ok(build_files_detail(
+            base_path,
+            run_id,
+            &status,
+            run_record.as_ref(),
+            delivery_record.as_ref(),
+        )),
+        MonitorDetailKind::Review => Ok(build_review_detail(
+            base_path,
+            run_id,
+            &status,
+            display_status,
+            next_actor,
+            run_record.as_ref(),
+            delivery_record.as_ref(),
+            claim_record.as_ref(),
+            resolution_record.as_ref(),
+            ack_record.as_ref(),
+            notification,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_task_detail(
+    base_path: &Path,
+    run_id: &RunId,
+    status: &crate::query::RunStatus,
+    display_status: DisplayStatus,
+    run_source: String,
+    run_mode: String,
+    run_record: Option<&RunRecord>,
+    sidecar: &LoadedMonitorSidecar,
+) -> MonitorRunDetail {
+    let formal_ts = run_record.map(|r| r.created_at.as_str().to_string());
+
+    if status.state == RunState::Inconsistent || run_record.is_none() {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Task,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "inconsistent".to_string(),
+            state_note: "Formal protocol records are inconsistent or corrupt; task detail is unavailable (inspect formal records manually)."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("formal_inconsistent"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    }
+
+    let run = run_record.expect("checked run_record is Some");
+    let meta = sidecar.meta.as_ref();
+    let (metadata_status, state_code, base_note) = if meta.is_some() {
+        (
+            "valid",
+            "ready",
+            "Read-only task summary from formal run record and verified monitor metadata.",
+        )
+    } else if sidecar.meta_corrupt {
+        (
+            "corrupt",
+            "metadata_corrupt",
+            "Monitor metadata (meta.json) is corrupt or rejected; showing formal run facts only.",
+        )
+    } else {
+        (
+            "missing",
+            "metadata_missing",
+            "No monitor metadata (meta.json) exists for this run; showing formal run facts only.",
+        )
+    };
+
+    let allowed_count = meta.and_then(|m| m.allowed_count);
+    let allowed_preview = meta.map(|m| m.allowed_preview.clone()).unwrap_or_default();
+    let allowed_truncated = allowed_count.is_some_and(|c| c > allowed_preview.len());
+    let started_at = meta.map(|m| m.started_at.as_str().to_string());
+    let summary_source = if meta.is_some() {
+        MonitorDetailSource::FormalAndMonitorMeta
+    } else {
+        MonitorDetailSource::FormalRecord
+    };
+    let summary_ts = started_at.clone().or_else(|| formal_ts.clone());
+
+    let task_summary = TaskDetailSummary {
+        run_id: run_id.to_string(),
+        source: run_source,
+        mode: run_mode,
+        formal_state: status.state.as_str().to_string(),
+        display_status,
+        metadata_status: metadata_status.to_string(),
+        task_code: meta.and_then(|m| m.task_code.clone()),
+        task_title: meta.and_then(|m| m.task_title.clone()),
+        orchestrator: meta.map(|m| m.orchestrator.clone()),
+        executor: meta.map(|m| m.executor.clone()),
+        workspace_label: meta.and_then(|m| m.workspace_label.clone()),
+        started_at,
+        created_at: formal_ts.clone(),
+        timeout_secs: meta.and_then(|m| m.timeout_secs),
+        allowed_count,
+        allowed_preview,
+        allowed_truncated,
+        sidecar_degraded: sidecar.degraded,
+    };
+
+    let (content_type, content_source, content_timestamp, display_copy, full_text, state_note) =
+        match read_monitor_display_readonly(base_path, run_id, MonitorDisplayKind::Task) {
+            Ok(Some(display_rec)) => {
+                match read_verified_formal_record_digest_readonly(base_path, run_id, RUN_FILE, run)
+                {
+                    Ok(Some(run_sha256)) => {
+                        match display_rec.validate_task_binding(run, &run_sha256) {
+                            Ok(()) => (
+                                MonitorDetailContentType::FullText,
+                                MonitorDetailSource::DisplayCopy,
+                                Some(display_rec.prepared_at.as_str().to_string()),
+                                MonitorDisplayCopyStatus::loaded(&display_rec),
+                                Some(display_rec.text),
+                                "Loaded non-authoritative task display copy bound to verified run.json (summary remains authoritative)."
+                                    .to_string(),
+                            ),
+                            Err(code) => (
+                                MonitorDetailContentType::Summary,
+                                summary_source,
+                                summary_ts,
+                                MonitorDisplayCopyStatus::fallback_invalid(code),
+                                None,
+                                format!(
+                                    "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                                ),
+                            ),
+                        }
+                    }
+                    Ok(None) | Err(_) => (
+                        MonitorDetailContentType::Summary,
+                        summary_source,
+                        summary_ts,
+                        MonitorDisplayCopyStatus::fallback_invalid("formal_record_unverifiable"),
+                        None,
+                        format!(
+                            "{base_note} Optional display copy could not verify run.json digest; fell back to read-only summary."
+                        ),
+                    ),
+                }
+            }
+            Ok(None) => (
+                MonitorDetailContentType::Summary,
+                summary_source,
+                summary_ts,
+                MonitorDisplayCopyStatus::absent(),
+                None,
+                base_note.to_string(),
+            ),
+            Err(code) => (
+                MonitorDetailContentType::Summary,
+                summary_source,
+                summary_ts,
+                MonitorDisplayCopyStatus::fallback_invalid(code),
+                None,
+                format!(
+                    "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                ),
+            ),
+        };
+
+    MonitorRunDetail {
+        schema: MONITOR_DETAIL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        kind: MonitorDetailKind::Task,
+        content_type,
+        content_source,
+        content_timestamp,
+        formal_timestamp: formal_ts,
+        state_code: state_code.to_string(),
+        state_note,
+        display_copy,
+        full_text,
+        task_summary: Some(task_summary),
+        delivery_summary: None,
+        files_summary: None,
+        review_summary: None,
+    }
+}
+
+fn build_delivery_detail(
+    base_path: &Path,
+    run_id: &RunId,
+    status: &crate::query::RunStatus,
+    display_status: DisplayStatus,
+    run_record: Option<&RunRecord>,
+    delivery_record: Option<&DeliveryRecord>,
+    notification: Option<NotificationSummary>,
+) -> MonitorRunDetail {
+    let formal_ts = delivery_record
+        .map(|d| d.delivered_at.as_str().to_string())
+        .or_else(|| run_record.map(|r| r.created_at.as_str().to_string()));
+
+    if status.state == RunState::Inconsistent {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Delivery,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "inconsistent".to_string(),
+            state_note: "Formal protocol records are inconsistent or corrupt; delivery detail is unavailable."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("formal_inconsistent"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    }
+
+    if status.state == RunState::Created {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Delivery,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "not_delivered".to_string(),
+            state_note: "Run has not recorded a formal delivery yet; delivery detail is unavailable until formal delivery completes."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("stage_not_reached"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    }
+
+    let (Some(run), Some(delivery)) = (run_record, delivery_record) else {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Delivery,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "inconsistent".to_string(),
+            state_note: "Formal run or delivery record is missing; delivery detail is unavailable."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("formal_inconsistent"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    };
+
+    let delivered_at = delivery.delivered_at.as_str().to_string();
+    let (artifact, verified_artifact_digest) = match load_strict_verified_artifact(
+        base_path, run, delivery,
+    ) {
+        Ok(pair) => pair,
+        Err(HandoffError::Simulation(SimulationError::ArtifactMissing { .. })) => {
+            return MonitorRunDetail {
+                    schema: MONITOR_DETAIL_SCHEMA.to_string(),
+                    run_id: run_id.to_string(),
+                    kind: MonitorDetailKind::Delivery,
+                    content_type: MonitorDetailContentType::Unavailable,
+                    content_source: MonitorDetailSource::Unavailable,
+                    content_timestamp: Some(delivered_at.clone()),
+                    formal_timestamp: Some(delivered_at.clone()),
+                    state_code: "artifact_missing".to_string(),
+                    state_note: "Delivery record exists, but the bound artifact file is missing; untrusted content is withheld."
+                        .to_string(),
+                    display_copy: MonitorDisplayCopyStatus::blocked_stage("artifact_unverified"),
+                    full_text: None,
+                    task_summary: None,
+                    delivery_summary: Some(DeliveryDetailSummary {
+                        formal_state: status.state.as_str().to_string(),
+                        display_status,
+                        verified: false,
+                        delivery_outcome: Some(delivery.outcome.as_str().to_string()),
+                        delivered_at: Some(delivered_at),
+                        artifact_kind: None,
+                        changed_file_count: None,
+                        change_kind_counts: None,
+                        changed_files_preview: Vec::new(),
+                        changed_files_truncated: false,
+                        command_count: None,
+                        has_unknown_exit_code: None,
+                        file_mutation_after_last_command: None,
+                        host_checks: Vec::new(),
+                        failure_stage: None,
+                        failure_code: None,
+                        failure_incomplete: None,
+                        offending_paths_count: None,
+                        notification,
+                        self_reported_tests_are_not_acceptance: true,
+                    }),
+                    files_summary: None,
+                    review_summary: None,
+                };
+        }
+        Err(_) => {
+            return MonitorRunDetail {
+                    schema: MONITOR_DETAIL_SCHEMA.to_string(),
+                    run_id: run_id.to_string(),
+                    kind: MonitorDetailKind::Delivery,
+                    content_type: MonitorDetailContentType::Unavailable,
+                    content_source: MonitorDetailSource::Unavailable,
+                    content_timestamp: Some(delivered_at.clone()),
+                    formal_timestamp: Some(delivered_at.clone()),
+                    state_code: "artifact_corrupt".to_string(),
+                    state_note: "Delivery artifact failed strict integrity or binding verification; untrusted content is withheld."
+                        .to_string(),
+                    display_copy: MonitorDisplayCopyStatus::blocked_stage("artifact_unverified"),
+                    full_text: None,
+                    task_summary: None,
+                    delivery_summary: Some(DeliveryDetailSummary {
+                        formal_state: status.state.as_str().to_string(),
+                        display_status,
+                        verified: false,
+                        delivery_outcome: Some(delivery.outcome.as_str().to_string()),
+                        delivered_at: Some(delivered_at),
+                        artifact_kind: None,
+                        changed_file_count: None,
+                        change_kind_counts: None,
+                        changed_files_preview: Vec::new(),
+                        changed_files_truncated: false,
+                        command_count: None,
+                        has_unknown_exit_code: None,
+                        file_mutation_after_last_command: None,
+                        host_checks: Vec::new(),
+                        failure_stage: None,
+                        failure_code: None,
+                        failure_incomplete: None,
+                        offending_paths_count: None,
+                        notification,
+                        self_reported_tests_are_not_acceptance: true,
+                    }),
+                    files_summary: None,
+                    review_summary: None,
+                };
+        }
+    };
+
+    let mut summary = DeliveryDetailSummary {
+        formal_state: status.state.as_str().to_string(),
+        display_status,
+        verified: true,
+        delivery_outcome: Some(delivery.outcome.as_str().to_string()),
+        delivered_at: Some(delivered_at.clone()),
+        artifact_kind: None,
+        changed_file_count: None,
+        change_kind_counts: None,
+        changed_files_preview: Vec::new(),
+        changed_files_truncated: false,
+        command_count: None,
+        has_unknown_exit_code: None,
+        file_mutation_after_last_command: None,
+        host_checks: Vec::new(),
+        failure_stage: None,
+        failure_code: None,
+        failure_incomplete: None,
+        offending_paths_count: None,
+        notification,
+        self_reported_tests_are_not_acceptance: true,
+    };
+
+    let (state_code, base_note) = match (delivery.outcome, artifact.payload) {
+        (DeliveryOutcome::Success, ArtifactPayload::Development(sub)) => {
+            if let Some(wt) = extract_verified_worktree_facts(&sub) {
+                summary.artifact_kind = Some(wt.artifact_kind.to_string());
+                summary.changed_file_count = Some(wt.total_files);
+                summary.change_kind_counts = Some(wt.kind_counts);
+                summary.changed_files_truncated = wt.total_files > MAX_CHANGED_FILES_PREVIEW;
+                summary.changed_files_preview = wt
+                    .safe_files
+                    .into_iter()
+                    .take(MAX_CHANGED_FILES_PREVIEW)
+                    .map(|f| f.path)
+                    .collect();
+                summary.command_count = wt.command_count;
+                summary.has_unknown_exit_code = wt.has_unknown_exit_code;
+                summary.file_mutation_after_last_command = wt.file_mutation_after_last_command;
+                summary.host_checks = wt.host_checks;
+            } else {
+                summary.artifact_kind = Some("development_proposal".to_string());
+            }
+            (
+                "delivery_succeeded",
+                "Strictly verified delivery summary (observed commands and self-reported tests are NOT acceptance; independent origin-session review is required).",
+            )
+        }
+        (DeliveryOutcome::Success, ArtifactPayload::SuccessCandidate(_)) => {
+            summary.artifact_kind = Some("simulation".to_string());
+            (
+                "delivery_succeeded",
+                "Strictly verified simulation delivery summary (not an accepted production delivery).",
+            )
+        }
+        (DeliveryOutcome::Failure, ArtifactPayload::Development(sub)) => {
+            summary.artifact_kind = Some("development_failure".to_string());
+            if let Some(details) = sub.failure_details {
+                if is_valid_safe_code(&details.stage, MAX_LABEL_BYTES) {
+                    summary.failure_stage = Some(details.stage);
+                }
+                if let Some(code) = details.detail_code
+                    && is_valid_safe_code(&code, MAX_LABEL_BYTES)
+                {
+                    summary.failure_code = Some(code);
+                }
+                summary.failure_incomplete = Some(details.incomplete);
+                summary.offending_paths_count = Some(details.offending_paths.len());
+            }
+            if summary.failure_code.is_none()
+                && let Some(code) = sub.failure
+                && is_valid_safe_code(&code, MAX_LABEL_BYTES)
+            {
+                summary.failure_code = Some(code);
+            }
+            (
+                "delivery_failed",
+                "Strictly verified failure delivery summary (no accepted deliverable; awaits or completed origin-session failure explanation).",
+            )
+        }
+        (DeliveryOutcome::Failure, ArtifactPayload::ExecutionFailure(fail)) => {
+            summary.artifact_kind = Some("execution_failure".to_string());
+            if is_valid_safe_code(&fail.stage, MAX_LABEL_BYTES) {
+                summary.failure_stage = Some(fail.stage);
+            }
+            let norm_code = fail.error_code.to_ascii_lowercase();
+            if is_valid_safe_code(&norm_code, MAX_LABEL_BYTES) {
+                summary.failure_code = Some(norm_code);
+            }
+            (
+                "delivery_failed",
+                "Strictly verified execution failure delivery summary (no accepted deliverable).",
+            )
+        }
+        (DeliveryOutcome::Success, _) => (
+            "delivery_succeeded",
+            "Strictly verified delivery summary (observed commands and self-reported tests are NOT acceptance).",
+        ),
+        (DeliveryOutcome::Failure, _) => (
+            "delivery_failed",
+            "Strictly verified failure delivery summary (no accepted deliverable).",
+        ),
+    };
+
+    let (content_type, content_source, content_timestamp, display_copy, full_text, state_note) =
+        match read_monitor_display_readonly(base_path, run_id, MonitorDisplayKind::Delivery) {
+            Ok(Some(display_rec)) => match read_verified_formal_record_digest_readonly(
+                base_path,
+                run_id,
+                DELIVERY_FILE,
+                delivery,
+            ) {
+                Ok(Some(del_sha256)) => match display_rec.validate_delivery_binding(
+                    run,
+                    delivery,
+                    &verified_artifact_digest,
+                    &del_sha256,
+                ) {
+                    Ok(()) => (
+                        MonitorDetailContentType::FullText,
+                        MonitorDetailSource::DisplayCopy,
+                        Some(display_rec.prepared_at.as_str().to_string()),
+                        MonitorDisplayCopyStatus::loaded(&display_rec),
+                        Some(display_rec.text),
+                        "Loaded non-authoritative delivery display copy bound to verified delivery.json and artifact digest (self-reported tests are NOT acceptance)."
+                            .to_string(),
+                    ),
+                    Err(code) => (
+                        MonitorDetailContentType::Summary,
+                        MonitorDetailSource::VerifiedArtifact,
+                        Some(delivered_at.clone()),
+                        MonitorDisplayCopyStatus::fallback_invalid(code),
+                        None,
+                        format!(
+                            "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                        ),
+                    ),
+                },
+                Ok(None) | Err(_) => (
+                    MonitorDetailContentType::Summary,
+                    MonitorDetailSource::VerifiedArtifact,
+                    Some(delivered_at.clone()),
+                    MonitorDisplayCopyStatus::fallback_invalid("formal_record_unverifiable"),
+                    None,
+                    format!(
+                        "{base_note} Optional display copy could not verify delivery.json digest; fell back to read-only summary."
+                    ),
+                ),
+            },
+            Ok(None) => (
+                MonitorDetailContentType::Summary,
+                MonitorDetailSource::VerifiedArtifact,
+                Some(delivered_at.clone()),
+                MonitorDisplayCopyStatus::absent(),
+                None,
+                base_note.to_string(),
+            ),
+            Err(code) => (
+                MonitorDetailContentType::Summary,
+                MonitorDetailSource::VerifiedArtifact,
+                Some(delivered_at.clone()),
+                MonitorDisplayCopyStatus::fallback_invalid(code),
+                None,
+                format!(
+                    "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                ),
+            ),
+        };
+
+    MonitorRunDetail {
+        schema: MONITOR_DETAIL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        kind: MonitorDetailKind::Delivery,
+        content_type,
+        content_source,
+        content_timestamp,
+        formal_timestamp: Some(delivered_at),
+        state_code: state_code.to_string(),
+        state_note,
+        display_copy,
+        full_text,
+        task_summary: None,
+        delivery_summary: Some(summary),
+        files_summary: None,
+        review_summary: None,
+    }
+}
+
+fn build_files_detail(
+    base_path: &Path,
+    run_id: &RunId,
+    status: &crate::query::RunStatus,
+    run_record: Option<&RunRecord>,
+    delivery_record: Option<&DeliveryRecord>,
+) -> MonitorRunDetail {
+    let formal_ts = delivery_record
+        .map(|d| d.delivered_at.as_str().to_string())
+        .or_else(|| run_record.map(|r| r.created_at.as_str().to_string()));
+
+    let unavailable = |state_code: &str, state_note: &str, ts: Option<String>| MonitorRunDetail {
+        schema: MONITOR_DETAIL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        kind: MonitorDetailKind::Files,
+        content_type: MonitorDetailContentType::Unavailable,
+        content_source: MonitorDetailSource::Unavailable,
+        content_timestamp: ts.clone(),
+        formal_timestamp: ts,
+        state_code: state_code.to_string(),
+        state_note: state_note.to_string(),
+        display_copy: MonitorDisplayCopyStatus::not_supported(),
+        full_text: None,
+        task_summary: None,
+        delivery_summary: None,
+        files_summary: None,
+        review_summary: None,
+    };
+
+    if status.state == RunState::Inconsistent {
+        return unavailable(
+            "inconsistent",
+            "Formal protocol records are inconsistent or corrupt; changed-file manifest is unavailable.",
+            formal_ts,
+        );
+    }
+
+    if status.state == RunState::Created {
+        return unavailable(
+            "not_delivered",
+            "Run has not recorded a formal delivery yet; no verified changed-file manifest is available.",
+            formal_ts,
+        );
+    }
+
+    let (Some(run), Some(delivery)) = (run_record, delivery_record) else {
+        return unavailable(
+            "inconsistent",
+            "Formal run or delivery record is missing; changed-file manifest is unavailable.",
+            formal_ts,
+        );
+    };
+
+    let delivered_at = delivery.delivered_at.as_str().to_string();
+    if delivery.outcome == DeliveryOutcome::Failure {
+        return unavailable(
+            "delivery_failed",
+            "Delivery failed; no verified changed-file manifest is available.",
+            Some(delivered_at),
+        );
+    }
+
+    let (artifact, _digest) = match load_strict_verified_artifact(base_path, run, delivery) {
+        Ok(pair) => pair,
+        Err(HandoffError::Simulation(SimulationError::ArtifactMissing { .. })) => {
+            return unavailable(
+                "artifact_missing",
+                "Delivery artifact file is missing; cannot load verified changed-file manifest.",
+                Some(delivered_at),
+            );
+        }
+        Err(_) => {
+            return unavailable(
+                "artifact_corrupt",
+                "Delivery artifact failed strict integrity or binding verification; changed-file manifest is withheld.",
+                Some(delivered_at),
+            );
+        }
+    };
+
+    let ArtifactPayload::Development(sub) = artifact.payload else {
+        return unavailable(
+            "not_applicable",
+            "This delivery mode does not carry a worktree changed-file manifest.",
+            Some(delivered_at),
+        );
+    };
+
+    let Some(wt) = extract_verified_worktree_facts(&sub) else {
+        return unavailable(
+            "not_applicable",
+            "Verified delivery does not contain a structured worktree file summary.",
+            Some(delivered_at),
+        );
+    };
+
+    let files: Vec<DetailFileEntry> = wt.safe_files.into_iter().take(MAX_DETAIL_FILES).collect();
+    let shown_files = files.len();
+    let omitted_files = wt.total_files.saturating_sub(shown_files);
+    let truncated = omitted_files > 0;
+    let state_note = if truncated {
+        format!(
+            "Verified changed-file manifest from delivery artifact ({shown_files} of {} shown; {omitted_files} omitted by display cap).",
+            wt.total_files
+        )
+    } else {
+        format!(
+            "Verified changed-file manifest from delivery artifact ({shown_files} of {} files).",
+            wt.total_files
+        )
+    };
+
+    MonitorRunDetail {
+        schema: MONITOR_DETAIL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        kind: MonitorDetailKind::Files,
+        content_type: MonitorDetailContentType::Summary,
+        content_source: MonitorDetailSource::VerifiedArtifact,
+        content_timestamp: Some(delivered_at.clone()),
+        formal_timestamp: Some(delivered_at.clone()),
+        state_code: "ready".to_string(),
+        state_note,
+        display_copy: MonitorDisplayCopyStatus::not_supported(),
+        full_text: None,
+        task_summary: None,
+        delivery_summary: None,
+        files_summary: Some(FilesDetailSummary {
+            verified: true,
+            delivered_at: Some(delivered_at),
+            total_files: wt.total_files,
+            shown_files,
+            truncated,
+            omitted_files,
+            max_files: MAX_DETAIL_FILES,
+            omitted_unsafe_files: wt.omitted_unsafe_files,
+            kind_counts: wt.kind_counts,
+            files,
+        }),
+        review_summary: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_review_detail(
+    base_path: &Path,
+    run_id: &RunId,
+    status: &crate::query::RunStatus,
+    display_status: DisplayStatus,
+    next_actor: NextActor,
+    run_record: Option<&RunRecord>,
+    delivery_record: Option<&DeliveryRecord>,
+    claim_record: Option<&ClaimRecord>,
+    resolution_record: Option<&ResolutionRecord>,
+    ack_record: Option<&AckRecord>,
+    notification: Option<NotificationSummary>,
+) -> MonitorRunDetail {
+    let formal_ts = ack_record
+        .map(|a| a.acknowledged_at.as_str().to_string())
+        .or_else(|| resolution_record.map(|r| r.resolved_at.as_str().to_string()))
+        .or_else(|| claim_record.map(|c| c.claimed_at.as_str().to_string()))
+        .or_else(|| delivery_record.map(|d| d.delivered_at.as_str().to_string()))
+        .or_else(|| run_record.map(|r| r.created_at.as_str().to_string()));
+
+    if status.state == RunState::Inconsistent {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Review,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "inconsistent".to_string(),
+            state_note: "Formal protocol records are inconsistent or corrupt; review detail is unavailable (inspect formal records manually)."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("formal_inconsistent"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    }
+
+    if status.state == RunState::Created {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Review,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "not_delivered".to_string(),
+            state_note: "Run has not been delivered yet; review stage has not started.".to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("stage_not_reached"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    }
+
+    let (state_code, reviewed, pending_action, merge_boundary_note, base_note) = match status.state
+    {
+        RunState::AwaitingReview => (
+            "not_reviewed",
+            false,
+            "Origin session must claim and independently review the delivery before any acceptance decision.",
+            "Unreviewed and unmerged: no formal decision exists yet; worker self-reported tests and notifications are not acceptance.",
+            "Delivery recorded; independent origin-session review has not started yet.",
+        ),
+        RunState::AwaitingExplanation => (
+            "awaiting_explanation",
+            false,
+            "Origin session must claim and explain the delivery failure.",
+            "Failure delivery (unmerged, no accepted deliverable): awaits origin-session failure explanation.",
+            "Failure delivery recorded; origin-session failure explanation has not started yet.",
+        ),
+        RunState::ReviewClaimed => (
+            "review_in_progress",
+            false,
+            "Claimed by origin session; complete independent review and persist formal resolution.",
+            "Review in progress and unmerged: no formal decision is persisted yet.",
+            "Origin session has claimed this delivery for independent review; no formal decision yet.",
+        ),
+        RunState::ExplanationClaimed => (
+            "explanation_in_progress",
+            false,
+            "Claimed by origin session; persist formal failure_explained resolution.",
+            "Failure explanation in progress (unmerged, no accepted deliverable).",
+            "Origin session has claimed this failed delivery for explanation; no formal decision yet.",
+        ),
+        RunState::AckPending => {
+            let boundary = match status.resolution_decision {
+                Some(ResolutionDecision::Accepted) => {
+                    "Accepted decision persisted (ACK pending): does NOT imply code is merged, integrated, or committed."
+                }
+                Some(ResolutionDecision::Rejected) => {
+                    "Rejected decision persisted (ACK pending): delivery is NOT accepted and NOT merged."
+                }
+                Some(ResolutionDecision::FailureExplained) => {
+                    "Failure explained persisted (ACK pending): no accepted or merged delivery."
+                }
+                None => "Resolution persisted; unmerged by default.",
+            };
+            (
+                "ack_pending",
+                true,
+                "Verify and record ACK only (do NOT re-review or alter the persisted decision).",
+                boundary,
+                "Formal resolution is persisted and awaiting ACK only (raw review reason/evidence are never exposed by monitor).",
+            )
+        }
+        RunState::Completed => {
+            let boundary = match status.resolution_decision {
+                Some(ResolutionDecision::Accepted) => {
+                    "Completed (accepted + acknowledged): handled does NOT imply merged, integrated, or committed into main branch."
+                }
+                Some(ResolutionDecision::Rejected) => {
+                    "Completed (rejected + acknowledged): delivery was NOT accepted and NOT merged."
+                }
+                Some(ResolutionDecision::FailureExplained) => {
+                    "Completed (failure_explained + acknowledged): no accepted or merged delivery."
+                }
+                None => "Completed; unmerged by default.",
+            };
+            (
+                "completed",
+                true,
+                "No pending protocol action (run completed; integration/merge remains an explicit separate step).",
+                boundary,
+                "Formal resolution and ACK are recorded (raw review reason/evidence are never exposed by monitor).",
+            )
+        }
+        RunState::Created | RunState::Inconsistent => unreachable!("handled above"),
+    };
+
+    let review_summary = ReviewDetailSummary {
+        formal_state: status.state.as_str().to_string(),
+        display_status,
+        delivery_outcome: status.delivery_outcome.map(|o| o.as_str().to_string()),
+        reviewed,
+        resolution_decision: status.resolution_decision.map(|d| d.as_str().to_string()),
+        claimed_at: claim_record.map(|c| c.claimed_at.as_str().to_string()),
+        resolved_at: resolution_record.map(|r| r.resolved_at.as_str().to_string()),
+        acknowledged_at: ack_record.map(|a| a.acknowledged_at.as_str().to_string()),
+        next_actor,
+        verify_ack_only: status.verify_ack_only,
+        pending_action: pending_action.to_string(),
+        merge_boundary_note: merge_boundary_note.to_string(),
+        not_merged_by_default: true,
+        self_reported_tests_are_not_acceptance: true,
+        notification,
+    };
+
+    // Stage isolation: NEVER open or display `display_review.json` until formal `resolution.json`
+    // is persisted and validated (`AckPending` or `Completed`).
+    if !reviewed {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Review,
+            content_type: MonitorDetailContentType::Summary,
+            content_source: MonitorDetailSource::FormalRecord,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: state_code.to_string(),
+            state_note: base_note.to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("stage_not_reached"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: Some(review_summary),
+        };
+    }
+
+    let (Some(run), Some(delivery), Some(resolution)) =
+        (run_record, delivery_record, resolution_record)
+    else {
+        return MonitorRunDetail {
+            schema: MONITOR_DETAIL_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            kind: MonitorDetailKind::Review,
+            content_type: MonitorDetailContentType::Unavailable,
+            content_source: MonitorDetailSource::Unavailable,
+            content_timestamp: formal_ts.clone(),
+            formal_timestamp: formal_ts,
+            state_code: "inconsistent".to_string(),
+            state_note: "Formal resolution records are missing; review detail is unavailable."
+                .to_string(),
+            display_copy: MonitorDisplayCopyStatus::blocked_stage("formal_inconsistent"),
+            full_text: None,
+            task_summary: None,
+            delivery_summary: None,
+            files_summary: None,
+            review_summary: None,
+        };
+    };
+
+    let (content_type, content_source, content_timestamp, display_copy, full_text, state_note) =
+        match read_monitor_display_readonly(base_path, run_id, MonitorDisplayKind::Review) {
+            Ok(Some(display_rec)) => match read_verified_formal_record_digest_readonly(
+                base_path,
+                run_id,
+                RESOLUTION_FILE,
+                resolution,
+            ) {
+                Ok(Some(res_sha256)) => {
+                    match display_rec.validate_review_binding(run, delivery, resolution, &res_sha256)
+                    {
+                        Ok(()) => (
+                            MonitorDetailContentType::FullText,
+                            MonitorDetailSource::DisplayCopy,
+                            Some(display_rec.prepared_at.as_str().to_string()),
+                            MonitorDisplayCopyStatus::loaded(&display_rec),
+                            Some(display_rec.text),
+                            "Loaded non-authoritative review display copy bound to verified resolution.json (formal decision and unmerged boundary remain authoritative)."
+                                .to_string(),
+                        ),
+                        Err(code) => (
+                            MonitorDetailContentType::Summary,
+                            MonitorDetailSource::FormalRecord,
+                            formal_ts.clone(),
+                            MonitorDisplayCopyStatus::fallback_invalid(code),
+                            None,
+                            format!(
+                                "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                            ),
+                        ),
+                    }
+                }
+                Ok(None) | Err(_) => (
+                    MonitorDetailContentType::Summary,
+                    MonitorDetailSource::FormalRecord,
+                    formal_ts.clone(),
+                    MonitorDisplayCopyStatus::fallback_invalid("formal_record_unverifiable"),
+                    None,
+                    format!(
+                        "{base_note} Optional display copy could not verify resolution.json digest; fell back to read-only summary."
+                    ),
+                ),
+            },
+            Ok(None) => (
+                MonitorDetailContentType::Summary,
+                MonitorDetailSource::FormalRecord,
+                formal_ts.clone(),
+                MonitorDisplayCopyStatus::absent(),
+                None,
+                base_note.to_string(),
+            ),
+            Err(code) => (
+                MonitorDetailContentType::Summary,
+                MonitorDetailSource::FormalRecord,
+                formal_ts.clone(),
+                MonitorDisplayCopyStatus::fallback_invalid(code),
+                None,
+                format!(
+                    "{base_note} Optional display copy was rejected ({code}); fell back to read-only summary."
+                ),
+            ),
+        };
+
+    MonitorRunDetail {
+        schema: MONITOR_DETAIL_SCHEMA.to_string(),
+        run_id: run_id.to_string(),
+        kind: MonitorDetailKind::Review,
+        content_type,
+        content_source,
+        content_timestamp,
+        formal_timestamp: formal_ts,
+        state_code: state_code.to_string(),
+        state_note,
+        display_copy,
+        full_text,
+        task_summary: None,
+        delivery_summary: None,
+        files_summary: None,
+        review_summary: Some(review_summary),
+    }
 }

@@ -1559,3 +1559,649 @@ fn v2_csp_hash_normalizes_lf_crlf_and_lone_cr_and_matches_live_index_response() 
     server.shutdown();
     server.join();
 }
+
+fn web_tree_digest_snapshot(root: &Path) -> std::collections::BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, String>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                out.insert(rel, "dir".to_string());
+                walk(base, &path, out);
+            } else if meta.is_file() && !meta.file_type().is_symlink() {
+                let bytes = fs::read(&path).unwrap();
+                out.insert(rel, compute_sha256_digest(&bytes).as_str().to_string());
+            } else {
+                out.insert(rel, "special".to_string());
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
+fn seed_web_worktree_run(
+    store: &Path,
+    run_id_str: &str,
+    created_at: &str,
+    file_count: usize,
+    decision: Option<ResolutionDecision>,
+    with_ack: bool,
+) -> (RunRecord, DeliveryRecord, Option<ResolutionRecord>) {
+    use pairtern::development::{Submission, TASK};
+    use pairtern::execution::StreamMetadataCounts;
+    use pairtern::native::MODEL;
+    use pairtern::native::worktree::{
+        CHECK_UTF8_NONEMPTY_NO_NUL, ChangedFileSummary, CheckSummary, WORKTREE_SUMMARY_SCHEMA_V2,
+        WorktreeDeliverySummary,
+    };
+    use pairtern::observation::extract_native_observation;
+    use pairtern::{ArtifactPayload, DeliveryArtifact, DeliveryOutcome};
+
+    let run_id = RunId::new(run_id_str).unwrap();
+    let run_dir = store
+        .join(STORE_DIR_NAME)
+        .join(RUNS_DIR_NAME)
+        .join(run_id.as_str());
+    fs::create_dir_all(&run_dir).unwrap();
+    let ts = Timestamp::new(created_at).unwrap();
+    let raw_prompt = "WEB_RAW_PROMPT_SECRET_9911";
+    let run = RunRecord {
+        version: PROTOCOL_VERSION,
+        run_id: run_id.clone(),
+        task_id: TaskId::new(TASK).unwrap(),
+        origin_thread_id: ThreadId::new(ORIGIN_UUID).unwrap(),
+        input_digest: compute_sha256_digest(raw_prompt.as_bytes()),
+        created_at: ts.clone(),
+    };
+    fs::write(
+        run_dir.join(RUN_FILE),
+        serde_json::to_vec_pretty(&run).unwrap(),
+    )
+    .unwrap();
+
+    let mut changes = Vec::with_capacity(file_count);
+    let mut allowed = Vec::with_capacity(file_count);
+    for idx in 0..file_count {
+        let path = format!("src/web_f{idx:03}.rs");
+        allowed.push(path.clone());
+        changes.push(ChangedFileSummary {
+            path,
+            kind: if idx % 2 == 0 {
+                "added".to_string()
+            } else {
+                "modified".to_string()
+            },
+            before_sha256: None,
+            after_sha256: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .to_string(),
+        });
+    }
+    let ndjson = json!({
+        "event": "result",
+        "conversation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "result": {
+            "conversation_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "status": "SUCCESS",
+            "response": "WEB_RAW_ANSWER_SECRET_8822",
+            "finished_reason": "stop"
+        }
+    })
+    .to_string();
+    let obs = extract_native_observation(&ndjson, StreamMetadataCounts::default(), 0);
+    let wt_summary = WorktreeDeliverySummary {
+        schema: WORKTREE_SUMMARY_SCHEMA_V2.to_string(),
+        worktree: r"D:\private\web-secret-worktree".to_string(),
+        session: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string(),
+        model: MODEL.to_string(),
+        baseline_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string(),
+        after_digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .to_string(),
+        head_oid: None,
+        allowed: allowed.clone(),
+        changes,
+        checks: vec![CheckSummary {
+            name: CHECK_UTF8_NONEMPTY_NO_NUL.to_string(),
+            exit_code: 0,
+            passed: true,
+        }],
+        note: "WEB_RAW_NOTE_SECRET_7733".to_string(),
+        native_observation: obs,
+    };
+
+    let msg = MessageId::new("msg-web-wt-1").unwrap();
+    let art = DeliveryArtifact {
+        version: PROTOCOL_VERSION,
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        origin_thread_id: run.origin_thread_id.clone(),
+        message_id: msg.clone(),
+        input_digest: run.input_digest.clone(),
+        outcome: DeliveryOutcome::Success,
+        scenario_label: "development".to_string(),
+        produced_at: ts.clone(),
+        payload: ArtifactPayload::Development(Submission {
+            prompt: raw_prompt.to_string(),
+            proposal: Some(Proposal {
+                text: serde_json::to_string(&wt_summary).unwrap(),
+                model: MODEL.to_string(),
+                total_tokens: Some(88),
+            }),
+            failure: None,
+            failure_details: None,
+        }),
+    };
+    let art_dir = store
+        .join(STORE_DIR_NAME)
+        .join(ARTIFACTS_DIR_NAME)
+        .join(run.run_id.as_str());
+    fs::create_dir_all(&art_dir).unwrap();
+    let mut art_bytes = serde_json::to_vec_pretty(&art).unwrap();
+    art_bytes.push(b'\n');
+    let payload_digest = compute_sha256_digest(&art_bytes);
+    fs::write(art_dir.join(ARTIFACT_FILE), art_bytes).unwrap();
+
+    let del = DeliveryRecord {
+        version: PROTOCOL_VERSION,
+        run_id: run.run_id.clone(),
+        task_id: run.task_id.clone(),
+        origin_thread_id: run.origin_thread_id.clone(),
+        input_digest: run.input_digest.clone(),
+        message_id: msg,
+        outcome: DeliveryOutcome::Success,
+        payload_digest,
+        delivered_at: Timestamp::new("2026-04-01T10:05:00Z").unwrap(),
+    };
+    fs::write(
+        run_dir.join(DELIVERY_FILE),
+        serde_json::to_vec_pretty(&del).unwrap(),
+    )
+    .unwrap();
+
+    let meta = MonitorMeta::new(
+        run.run_id.clone(),
+        "worktree",
+        MonitorActor::sanitized("codex", "Codex", Some("gpt-5")),
+        MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+        Some("wt-web".to_string()),
+        Some(&allowed),
+        Some(900),
+        ts,
+    )
+    .with_task_metadata(
+        Some("TASK-043-WEB".to_string()),
+        Some("Web 详情接口回归".to_string()),
+    );
+    write_monitor_meta_once(store, &meta).unwrap();
+
+    let res = decision.map(|dec| {
+        let claim = ClaimRecord {
+            version: PROTOCOL_VERSION,
+            run_id: del.run_id.clone(),
+            task_id: del.task_id.clone(),
+            origin_thread_id: del.origin_thread_id.clone(),
+            message_id: del.message_id.clone(),
+            delivery_outcome: del.outcome,
+            payload_digest: del.payload_digest.clone(),
+            claimed_at: Timestamp::new("2026-04-01T10:06:00Z").unwrap(),
+        };
+        fs::write(
+            run_dir.join(CLAIM_FILE),
+            serde_json::to_vec_pretty(&claim).unwrap(),
+        )
+        .unwrap();
+        let r = ResolutionRecord {
+            version: PROTOCOL_VERSION,
+            run_id: del.run_id.clone(),
+            task_id: del.task_id.clone(),
+            origin_thread_id: del.origin_thread_id.clone(),
+            message_id: del.message_id.clone(),
+            delivery_outcome: del.outcome,
+            payload_digest: del.payload_digest.clone(),
+            decision: dec,
+            reason: NonEmptyText::new("WEB_RAW_REVIEW_REASON_SECRET_6644").unwrap(),
+            evidence: NonEmptyText::new("WEB_RAW_REVIEW_EVIDENCE_SECRET_5533").unwrap(),
+            resolved_at: Timestamp::new("2026-04-01T10:07:00Z").unwrap(),
+        };
+        fs::write(
+            run_dir.join(RESOLUTION_FILE),
+            serde_json::to_vec_pretty(&r).unwrap(),
+        )
+        .unwrap();
+        if with_ack {
+            let ack = AckRecord {
+                version: PROTOCOL_VERSION,
+                run_id: r.run_id.clone(),
+                task_id: r.task_id.clone(),
+                origin_thread_id: r.origin_thread_id.clone(),
+                message_id: r.message_id.clone(),
+                payload_digest: r.payload_digest.clone(),
+                resolution_decision: r.decision,
+                resolved_at: r.resolved_at.clone(),
+                acknowledged_at: Timestamp::new("2026-04-01T10:08:00Z").unwrap(),
+            };
+            fs::write(
+                run_dir.join(ACK_FILE),
+                serde_json::to_vec_pretty(&ack).unwrap(),
+            )
+            .unwrap();
+        }
+        r
+    });
+    (run, del, res)
+}
+
+#[test]
+fn m38c_web_api_detail_endpoints_display_copy_fallback_no_leak_and_size_bounds() {
+    use pairtern::monitor::{
+        MAX_DETAIL_FILES, MAX_DETAIL_RESPONSE_BYTES, MAX_MONITOR_DISPLAY_TEXT_BYTES,
+        MONITOR_DETAIL_SCHEMA, MONITOR_DISPLAY_AUTHORITY, MONITOR_DISPLAY_SCHEMA,
+        MonitorDisplayKind,
+    };
+    use pairtern::monitor_storage::monitor_display_path;
+
+    let fx = ScopedDir::new("m38c-web-detail");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+
+    // Seed 52 completed runs + 1 active worktree run so snapshot limit (50) hides oldest completed runs.
+    let (wt_run, _wt_del, wt_res) = seed_web_worktree_run(
+        &store,
+        "web-det-main-01",
+        "2026-04-01T12:00:00Z",
+        MAX_DETAIL_FILES + 4,
+        Some(ResolutionDecision::Accepted),
+        true,
+    );
+    let wt_res = wt_res.unwrap();
+    for i in 0..52usize {
+        let ts = format!("2026-04-01T08:{:02}:00Z", i);
+        let _ = seed_run(
+            &store,
+            &format!("web-det-hist-{i:02}"),
+            &ts,
+            SimulationScenario::Correct,
+            Some(ResolutionDecision::Accepted),
+            true,
+        );
+    }
+
+    // Prepare max-size safe display_task.json (12 KiB) & valid display_review.json.
+    let run_sha = compute_sha256_digest(
+        &fs::read(
+            store
+                .join(STORE_DIR_NAME)
+                .join(RUNS_DIR_NAME)
+                .join(wt_run.run_id.as_str())
+                .join(RUN_FILE),
+        )
+        .unwrap(),
+    );
+    let res_sha = compute_sha256_digest(
+        &fs::read(
+            store
+                .join(STORE_DIR_NAME)
+                .join(RUNS_DIR_NAME)
+                .join(wt_run.run_id.as_str())
+                .join(RESOLUTION_FILE),
+        )
+        .unwrap(),
+    );
+    let big_safe_text = "安全展示行：TASK-043 只读详情测试。\n".repeat(199);
+    assert!(big_safe_text.len() <= MAX_MONITOR_DISPLAY_TEXT_BYTES);
+    let task_disp_path = monitor_display_path(&store, &wt_run.run_id, MonitorDisplayKind::Task);
+    fs::create_dir_all(task_disp_path.parent().unwrap()).unwrap();
+    fs::write(
+        &task_disp_path,
+        serde_json::to_vec(&json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": wt_run.run_id.as_str(),
+            "kind": "task",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T12:00:05Z",
+            "binding": {
+                "record_file": RUN_FILE,
+                "record_sha256": run_sha.as_str(),
+                "task_id": wt_run.task_id.as_str(),
+                "input_digest": wt_run.input_digest.as_str()
+            },
+            "text": big_safe_text
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rev_disp_path = monitor_display_path(&store, &wt_run.run_id, MonitorDisplayKind::Review);
+    fs::write(
+        &rev_disp_path,
+        serde_json::to_vec(&json!({
+            "schema": MONITOR_DISPLAY_SCHEMA,
+            "run_id": wt_run.run_id.as_str(),
+            "kind": "review",
+            "authority": MONITOR_DISPLAY_AUTHORITY,
+            "prepared_by": "Codex",
+            "prepared_at": "2026-04-01T10:07:10Z",
+            "binding": {
+                "record_file": RESOLUTION_FILE,
+                "record_sha256": res_sha.as_str(),
+                "task_id": wt_res.task_id.as_str(),
+                "input_digest": wt_run.input_digest.as_str(),
+                "message_id": wt_res.message_id.as_str(),
+                "payload_digest": wt_res.payload_digest.as_str(),
+                "delivery_outcome": "success",
+                "resolution_decision": "accepted"
+            },
+            "text": "复核正文展示：独立复核通过，待人工合并。"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store.clone()),
+        MonitorServerConfig {
+            cache_ttl: Duration::from_secs(30),
+            ..MonitorServerConfig::default()
+        },
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let port = server.port();
+
+    let snap_resp = valid_get(port, "/api/snapshot");
+    assert_eq!(snap_resp.status, 200);
+    let snap_val: Value = serde_json::from_str(&snap_resp.body).unwrap();
+    let tok = snap_val["active_store"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let before_tree = web_tree_digest_snapshot(&store);
+
+    // 1. Task -> full_text from valid display_task.json, within MAX_DETAIL_RESPONSE_BYTES.
+    let r_task = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-main-01&kind=task"),
+    );
+    assert_eq!(r_task.status, 200);
+    assert_security_headers(&r_task.headers);
+    assert!(r_task.body.len() <= MAX_DETAIL_RESPONSE_BYTES);
+    let v_task: Value = serde_json::from_str(&r_task.body).unwrap();
+    assert_eq!(v_task["ok"], true);
+    assert_eq!(v_task["schema"], MONITOR_DETAIL_SCHEMA);
+    assert_eq!(v_task["active_store"]["token"], tok);
+    assert_eq!(v_task["detail"]["content_type"], "full_text");
+    assert_eq!(v_task["detail"]["content_source"], "display_copy");
+    assert_eq!(
+        v_task["detail"]["content_timestamp"],
+        "2026-04-01T12:00:05Z"
+    );
+    assert_eq!(v_task["detail"]["display_copy"]["state"], "loaded");
+    assert_eq!(v_task["detail"]["display_copy"]["non_authoritative"], true);
+    assert_eq!(v_task["detail"]["full_text"], big_safe_text);
+
+    // 2. Delivery -> absent display_delivery.json -> summary fallback (no full_text).
+    let r_del = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-main-01&kind=delivery"),
+    );
+    assert_eq!(r_del.status, 200);
+    assert_security_headers(&r_del.headers);
+    assert!(r_del.body.len() <= MAX_DETAIL_RESPONSE_BYTES);
+    let v_del: Value = serde_json::from_str(&r_del.body).unwrap();
+    assert_eq!(v_del["detail"]["content_type"], "summary");
+    assert_eq!(v_del["detail"]["content_source"], "verified_artifact");
+    assert_eq!(v_del["detail"]["display_copy"]["state"], "absent");
+    assert!(v_del["detail"].get("full_text").is_none());
+    assert_eq!(
+        v_del["detail"]["delivery_summary"]["self_reported_tests_are_not_acceptance"],
+        true
+    );
+
+    // 3. Files -> verified truncated file manifest, within MAX_DETAIL_RESPONSE_BYTES.
+    let r_files = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-main-01&kind=files"),
+    );
+    assert_eq!(r_files.status, 200);
+    assert_security_headers(&r_files.headers);
+    assert!(r_files.body.len() <= MAX_DETAIL_RESPONSE_BYTES);
+    let v_files: Value = serde_json::from_str(&r_files.body).unwrap();
+    assert_eq!(v_files["detail"]["content_type"], "summary");
+    assert_eq!(
+        v_files["detail"]["files_summary"]["total_files"],
+        MAX_DETAIL_FILES + 4
+    );
+    assert_eq!(
+        v_files["detail"]["files_summary"]["shown_files"],
+        MAX_DETAIL_FILES
+    );
+    assert_eq!(v_files["detail"]["files_summary"]["truncated"], true);
+    assert_eq!(v_files["detail"]["files_summary"]["omitted_files"], 4);
+
+    // 4. Review -> full_text from valid display_review.json, never leaks raw reason/evidence/UUID.
+    let r_rev = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-main-01&kind=review"),
+    );
+    assert_eq!(r_rev.status, 200);
+    assert_security_headers(&r_rev.headers);
+    let v_rev: Value = serde_json::from_str(&r_rev.body).unwrap();
+    assert_eq!(v_rev["detail"]["content_type"], "full_text");
+    assert_eq!(v_rev["detail"]["content_source"], "display_copy");
+    assert_eq!(
+        v_rev["detail"]["review_summary"]["resolution_decision"],
+        "accepted"
+    );
+    assert_eq!(
+        v_rev["detail"]["review_summary"]["not_merged_by_default"],
+        true
+    );
+
+    for body in [&r_task.body, &r_del.body, &r_files.body, &r_rev.body] {
+        for canary in [
+            "WEB_RAW_PROMPT_SECRET_9911",
+            "WEB_RAW_ANSWER_SECRET_8822",
+            "WEB_RAW_NOTE_SECRET_7733",
+            "WEB_RAW_REVIEW_REASON_SECRET_6644",
+            "WEB_RAW_REVIEW_EVIDENCE_SECRET_5533",
+            "web-secret-worktree",
+            ORIGIN_UUID,
+        ] {
+            assert!(!body.contains(canary), "detail leaked {canary}");
+        }
+    }
+
+    // 5. Snapshot visibility boundary: oldest omitted run beyond 50 MUST return 404.
+    let r_omitted = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-hist-00&kind=task"),
+    );
+    assert_eq!(r_omitted.status, 404);
+    assert_security_headers(&r_omitted.headers);
+    assert!(!r_omitted.body.contains("web-det-hist-00"));
+
+    // Read-only guarantee before tampering test.
+    assert_eq!(web_tree_digest_snapshot(&store), before_tree);
+
+    // 6. No stale response reuse: tampering display_task.json on disk immediately falls back even with 30s cache_ttl!
+    fs::write(&task_disp_path, b"{\"tampered\":true}").unwrap();
+    let r_task_tampered = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=web-det-main-01&kind=task"),
+    );
+    assert_eq!(r_task_tampered.status, 200);
+    let v_tt: Value = serde_json::from_str(&r_task_tampered.body).unwrap();
+    assert_eq!(v_tt["detail"]["content_type"], "summary");
+    assert_eq!(v_tt["detail"]["display_copy"]["state"], "fallback_invalid");
+    assert!(v_tt["detail"].get("full_text").is_none());
+
+    server.shutdown();
+    server.join();
+}
+
+#[test]
+fn m38c_web_api_detail_security_matrix_and_no_lifetime_extension() {
+    let fx = ScopedDir::new("m38c-web-det-sec");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    let _ = seed_run(
+        &store,
+        "web-det-sec-01",
+        "2026-04-01T10:00:00Z",
+        SimulationScenario::Correct,
+        Some(ResolutionDecision::Accepted),
+        true,
+    );
+
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store.clone()),
+        MonitorServerConfig::default(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let port = server.port();
+
+    let snap = valid_get(port, "/api/snapshot");
+    let tok = serde_json::from_str::<Value>(&snap.body).unwrap()["active_store"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Query parameter rejection matrix.
+    let bad_400 = [
+        "/api/detail".to_string(),
+        "/api/detail?".to_string(),
+        "/api/detail?run=web-det-sec-01&kind=task".to_string(),
+        format!("/api/detail?store={tok}&kind=task"),
+        format!("/api/detail?store={tok}&run=web-det-sec-01"),
+        format!("/api/detail?store={tok}&store={tok}&run=web-det-sec-01&kind=task"),
+        format!("/api/detail?store={tok}&run=web-det-sec-01&run=web-det-sec-01&kind=task"),
+        format!("/api/detail?store={tok}&run=web-det-sec-01&kind=task&kind=review"),
+        format!("/api/detail?store={tok}&run=web-det-sec-01&kind=task&extra=1"),
+        format!("/api/detail?store={tok}&run=web-det-sec-01&kind=prompt"),
+        format!("/api/detail?store={tok}&run=../escape&kind=task"),
+        format!("/api/detail?store={tok}&run=UPPER-RUN&kind=task"),
+        format!("/api/detail?store={tok}&run=con&kind=task"),
+        format!("/api/detail?store={tok}&run=run%2Fbad&kind=task"),
+    ];
+    for target in bad_400 {
+        let resp = valid_get(port, &target);
+        assert_eq!(resp.status, 400, "expected 400 for {target}");
+        assert_security_headers(&resp.headers);
+        assert!(!resp.body.contains("web-det-sec-01"));
+        assert!(!resp.body.contains(&tok));
+    }
+
+    // Invalid/foreign store token -> 403 store_selection_invalid without echoing token/path.
+    for bad_store in ["st_0000000000000000", "notatoken", "C:/Windows"] {
+        let resp = valid_get(
+            port,
+            &format!("/api/detail?store={bad_store}&run=web-det-sec-01&kind=task"),
+        );
+        assert_eq!(resp.status, 403, "expected 403 for store={bad_store}");
+        assert_security_headers(&resp.headers);
+        assert!(!resp.body.contains(bad_store));
+    }
+
+    // Unknown run -> 404.
+    let r_404 = valid_get(
+        port,
+        &format!("/api/detail?store={tok}&run=missing-run-99&kind=task"),
+    );
+    assert_eq!(r_404.status, 404);
+    assert!(!r_404.body.contains("missing-run-99"));
+
+    // Non-GET, Host, Origin, Sec-Fetch-Site, Content-Length, Transfer-Encoding on /api/detail.
+    let detail_url = format!("/api/detail?store={tok}&run=web-det-sec-01&kind=task");
+    for method in ["POST", "PUT", "DELETE", "HEAD", "OPTIONS"] {
+        let resp = send_raw_http(
+            port,
+            format!("{method} {detail_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(resp.status, 405, "expected 405 for {method}");
+        assert!(resp.headers.contains("Allow: GET"));
+    }
+    let r_bad_host = send_raw_http(
+        port,
+        format!("GET {detail_url} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(r_bad_host.status, 403);
+    let r_bad_origin = send_raw_http(
+        port,
+        format!(
+            "GET {detail_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(r_bad_origin.status, 403);
+    let r_cross_site = send_raw_http(
+        port,
+        format!(
+            "GET {detail_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(r_cross_site.status, 403);
+    let r_cl = send_raw_http(
+        port,
+        format!(
+            "GET {detail_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\nhi"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(r_cl.status, 400);
+    let big_hdr = "x".repeat(MAX_REQUEST_HEADER_BYTES + 128);
+    let r_431 = send_raw_http(
+        port,
+        format!("GET {detail_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: {big_hdr}\r\n\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(r_431.status, 431);
+
+    server.shutdown();
+    server.join();
+
+    // Error requests to /api/detail MUST NOT extend server initial-connect lifetime.
+    let short_srv = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store),
+        MonitorServerConfig {
+            initial_connect_timeout: Duration::from_millis(250),
+            idle_timeout: Duration::from_secs(5),
+            ..MonitorServerConfig::default()
+        },
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+    let sp = short_srv.port();
+    let started = Instant::now();
+    for _ in 0..4 {
+        let resp = valid_get(
+            sp,
+            "/api/detail?store=st_0000000000000000&run=web-det-sec-01&kind=task",
+        );
+        assert_eq!(resp.status, 403);
+        thread::sleep(Duration::from_millis(45));
+    }
+    short_srv.join();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "rejected /api/detail requests must never extend server lifetime"
+    );
+}

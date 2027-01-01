@@ -2,8 +2,9 @@
 //!
 //! Security & Operational Invariants:
 //! - Binds ONLY `127.0.0.1:0` (IPv4 loopback ephemeral port) via `std::net::TcpListener`.
-//! - Serves ONLY `GET /` and `GET /api/snapshot` (plus `?store=<opaque_token>` / `?keepalive=1`).
-//! - Calls ONLY Phase 1 read-only `query_monitor_snapshot`; zero writes, zero AI/exec calls.
+//! - Serves ONLY `GET /`, `GET /api/snapshot` (plus `?store=<opaque_token>` / `?keepalive=1`),
+//!   and `GET /api/detail?store=<opaque_token>&run=<run_id>&kind=<task|delivery|files|review>`.
+//! - Calls ONLY strictly read-only monitor snapshot and detail queries; zero writes, zero AI/exec calls.
 //! - Rejects non-GET with `405 Method Not Allowed`, request bodies & header framing conflicts with
 //!   `400 Bad Request`, bad/missing/duplicate `Host` (`400`/`403`), cross-origin `Origin` or
 //!   `Sec-Fetch-Site` (`403`), unknown routes (`404`), headers > 4096 bytes (`431`), slow reads
@@ -28,7 +29,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::monitor::{
-    DEFAULT_MONITOR_SNAPSHOT_LIMIT, MonitorSnapshot, current_utc_timestamp, query_monitor_snapshot,
+    DEFAULT_MONITOR_SNAPSHOT_LIMIT, MAX_DETAIL_RESPONSE_BYTES, MONITOR_DETAIL_SCHEMA,
+    MonitorDetailKind, MonitorRunDetail, MonitorSnapshot, current_utc_timestamp,
+    is_safe_display_run_id, query_monitor_run_detail, query_monitor_snapshot,
 };
 use crate::monitor_launch::{LaunchOutcome, launch_monitor_browser};
 use crate::monitor_stores::{
@@ -36,6 +39,7 @@ use crate::monitor_stores::{
     normalized_store_key, resolve_user_home_dir, safe_store_label, sanitize_path_display,
     store_dir_exists_readonly, validate_store_root_on_disk,
 };
+use crate::protocol::{ProtocolError, RunId};
 
 pub const MONITOR_HTML: &str = include_str!("../assets/monitor.html");
 
@@ -129,6 +133,18 @@ struct KeepaliveApiResponse {
     ok: bool,
     keepalive: bool,
     server_time: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DetailApiResponse {
+    ok: bool,
+    schema: &'static str,
+    server_time: String,
+    store_binding_mode: &'static str,
+    active_store: ActiveStoreInfo,
+    run_id: String,
+    kind: MonitorDetailKind,
+    detail: MonitorRunDetail,
 }
 
 /// Normalizes HTML line endings per HTML input-stream preprocessing rules:
@@ -378,6 +394,9 @@ impl StoreResolverState {
                 if let Some(tok) = requested_store_token
                     && tok != bound_token
                 {
+                    return (Err(HttpError::InvalidStoreSelection), None);
+                }
+                if validate_store_root_on_disk(root, false).is_err() {
                     return (Err(HttpError::InvalidStoreSelection), None);
                 }
                 let display_path = root.to_string_lossy().into_owned();
@@ -842,6 +861,11 @@ enum Route {
         store_token: Option<String>,
         keepalive: bool,
     },
+    ApiDetail {
+        store_token: String,
+        run_id: RunId,
+        kind: MonitorDetailKind,
+    },
 }
 
 fn compute_header_read_deadline(
@@ -1201,6 +1225,59 @@ fn parse_route(target: &str) -> Result<Route, HttpError> {
                 keepalive,
             })
         }
+        "/api/detail" => {
+            let Some(query) = query_opt else {
+                return Err(HttpError::BadRequest);
+            };
+            if query.is_empty() {
+                return Err(HttpError::BadRequest);
+            }
+            let mut store_token: Option<String> = None;
+            let mut run_id: Option<RunId> = None;
+            let mut kind: Option<MonitorDetailKind> = None;
+            for pair in query.split('&') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return Err(HttpError::BadRequest);
+                };
+                if k.is_empty() || v.is_empty() {
+                    return Err(HttpError::BadRequest);
+                }
+                match k {
+                    "store" => {
+                        if store_token.is_some() {
+                            return Err(HttpError::BadRequest);
+                        }
+                        if !is_valid_opaque_token(v) {
+                            return Err(HttpError::InvalidStoreSelection);
+                        }
+                        store_token = Some(v.to_string());
+                    }
+                    "run" => {
+                        if run_id.is_some() || !is_safe_display_run_id(v) {
+                            return Err(HttpError::BadRequest);
+                        }
+                        let parsed = RunId::new(v).map_err(|_| HttpError::BadRequest)?;
+                        run_id = Some(parsed);
+                    }
+                    "kind" => {
+                        if kind.is_some() {
+                            return Err(HttpError::BadRequest);
+                        }
+                        let parsed = MonitorDetailKind::parse(v).ok_or(HttpError::BadRequest)?;
+                        kind = Some(parsed);
+                    }
+                    _ => return Err(HttpError::BadRequest),
+                }
+            }
+            match (store_token, run_id, kind) {
+                (Some(store_token), Some(run_id), Some(kind)) => Ok(Route::ApiDetail {
+                    store_token,
+                    run_id,
+                    kind,
+                }),
+                _ => Err(HttpError::BadRequest),
+            }
+        }
         _ => Err(HttpError::NotFound),
     }
 }
@@ -1287,6 +1364,74 @@ fn dispatch_route(route: Route, shared: &ServerShared) -> Result<Vec<u8>, HttpEr
                 snapshot: snapshot.as_deref(),
             };
             let body = serde_json::to_vec(&payload).map_err(|_| HttpError::InternalError)?;
+            Ok(build_http_response(
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &shared.csp_header,
+                None,
+                &body,
+            ))
+        }
+        Route::ApiDetail {
+            store_token,
+            run_id,
+            kind,
+        } => {
+            let (resolve_res, allowed_keys) = {
+                let mut resolver = shared
+                    .resolver
+                    .lock()
+                    .map_err(|_| HttpError::InternalError)?;
+                resolver.resolve_request(Some(&store_token))
+            };
+            if let Some(allowed) = allowed_keys {
+                shared.cache.retain_roots(&allowed);
+            }
+            let selection = resolve_res?;
+            let (Some(root), Some(active_store)) = (selection.target_root, selection.active_store)
+            else {
+                return Err(HttpError::InvalidStoreSelection);
+            };
+
+            // Resolve visibility against a fresh snapshot of the latest validated store root
+            // (never reusing cached cross-root or stale detail responses).
+            let snapshot = match query_monitor_snapshot(&root, DEFAULT_MONITOR_SNAPSHOT_LIMIT) {
+                Ok(snap) => snap,
+                Err(ProtocolError::UnsafePath { .. }) => {
+                    return Err(HttpError::InvalidStoreSelection);
+                }
+                Err(_) => return Err(HttpError::InternalError),
+            };
+            if !snapshot.store_exists || !snapshot.runs.iter().any(|r| r.run_id == run_id.as_str())
+            {
+                return Err(HttpError::NotFound);
+            }
+
+            let detail = match query_monitor_run_detail(&root, &run_id, kind) {
+                Ok(d) => d,
+                Err(ProtocolError::RunNotFound { .. }) => return Err(HttpError::NotFound),
+                Err(ProtocolError::UnsafePath { .. }) => {
+                    return Err(HttpError::InvalidStoreSelection);
+                }
+                Err(ProtocolError::InvalidIdentifier { .. }) => return Err(HttpError::BadRequest),
+                Err(_) => return Err(HttpError::InternalError),
+            };
+
+            let payload = DetailApiResponse {
+                ok: true,
+                schema: MONITOR_DETAIL_SCHEMA,
+                server_time: current_utc_timestamp().as_str().to_string(),
+                store_binding_mode: selection.binding_mode,
+                active_store,
+                run_id: run_id.to_string(),
+                kind,
+                detail,
+            };
+            let body = serde_json::to_vec(&payload).map_err(|_| HttpError::InternalError)?;
+            if body.len() > MAX_DETAIL_RESPONSE_BYTES {
+                return Err(HttpError::InternalError);
+            }
             Ok(build_http_response(
                 200,
                 "OK",

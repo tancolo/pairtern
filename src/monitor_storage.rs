@@ -17,14 +17,16 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 
 use crate::monitor::{
-    LastPreflightError, LivenessState, MAX_MONITOR_LIVE_BYTES, MAX_MONITOR_META_BYTES,
-    MAX_PREFLIGHT_ERROR_BYTES, MonitorAggregator, MonitorEventKind, MonitorLive, MonitorMeta,
-    MonitorStage, NormalizedMonitorEvent, ParsedMonitorEvent, current_utc_timestamp,
-    current_utc_unix_secs, enforce_live_byte_budget, format_utc_rfc3339, parse_rfc3339_unix_secs,
+    LastPreflightError, LivenessState, MAX_MONITOR_DISPLAY_BYTES, MAX_MONITOR_LIVE_BYTES,
+    MAX_MONITOR_META_BYTES, MAX_PREFLIGHT_ERROR_BYTES, MonitorAggregator, MonitorDisplayKind,
+    MonitorDisplayRecord, MonitorEventKind, MonitorLive, MonitorMeta, MonitorStage,
+    NormalizedMonitorEvent, ParsedMonitorEvent, current_utc_timestamp, current_utc_unix_secs,
+    enforce_live_byte_budget, format_utc_rfc3339, parse_rfc3339_unix_secs,
 };
 use crate::notification::reject_duplicate_json_keys;
-use crate::protocol::{ProtocolError, RunId, Timestamp};
-use crate::storage::STORE_DIR_NAME;
+use crate::protocol::{Digest, ProtocolError, RunId, Timestamp};
+use crate::simulation::compute_sha256_digest;
+use crate::storage::{DELIVERY_FILE, RESOLUTION_FILE, RUN_FILE, RUNS_DIR_NAME, STORE_DIR_NAME};
 use crate::workflow::is_reparse_or_symlink;
 
 pub const MONITOR_DIR_NAME: &str = "monitor";
@@ -32,6 +34,11 @@ pub const MONITOR_META_FILE: &str = "meta.json";
 pub const MONITOR_LIVE_FILE: &str = "live.json";
 pub const MONITOR_ALIVE_LOCK_FILE: &str = "alive.lock";
 pub const MONITOR_PREFLIGHT_ERROR_FILE: &str = "last_preflight_error.json";
+pub const MONITOR_DISPLAY_TASK_FILE: &str = "display_task.json";
+pub const MONITOR_DISPLAY_DELIVERY_FILE: &str = "display_delivery.json";
+pub const MONITOR_DISPLAY_REVIEW_FILE: &str = "display_review.json";
+
+const MAX_FORMAL_RECORD_HASH_BYTES: u64 = 1024 * 1024;
 
 pub const LIVE_THROTTLE_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_MONITOR_QUEUE_CAPACITY: usize = 64;
@@ -43,6 +50,7 @@ static MON_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedMonitorSidecar {
     pub meta: Option<MonitorMeta>,
+    pub meta_corrupt: bool,
     pub live: Option<MonitorLive>,
     pub liveness: LivenessState,
     pub degraded: bool,
@@ -52,6 +60,7 @@ impl LoadedMonitorSidecar {
     pub(crate) fn empty() -> Self {
         Self {
             meta: None,
+            meta_corrupt: false,
             live: None,
             liveness: LivenessState::NotObserved,
             degraded: false,
@@ -83,6 +92,18 @@ pub fn monitor_preflight_error_path(base_path: &Path) -> PathBuf {
         .join(STORE_DIR_NAME)
         .join(MONITOR_DIR_NAME)
         .join(MONITOR_PREFLIGHT_ERROR_FILE)
+}
+
+pub fn monitor_display_file_name(kind: MonitorDisplayKind) -> &'static str {
+    match kind {
+        MonitorDisplayKind::Task => MONITOR_DISPLAY_TASK_FILE,
+        MonitorDisplayKind::Delivery => MONITOR_DISPLAY_DELIVERY_FILE,
+        MonitorDisplayKind::Review => MONITOR_DISPLAY_REVIEW_FILE,
+    }
+}
+
+pub fn monitor_display_path(base_path: &Path, run_id: &RunId, kind: MonitorDisplayKind) -> PathBuf {
+    monitor_run_dir(base_path, run_id).join(monitor_display_file_name(kind))
 }
 
 /// Validates `base_path` and its ancestors for read-only monitor queries.
@@ -346,6 +367,7 @@ pub(crate) fn read_monitor_sidecar_readonly(
         Err(_) => {
             return LoadedMonitorSidecar {
                 meta: None,
+                meta_corrupt: true,
                 live: None,
                 liveness: LivenessState::Unknown,
                 degraded: true,
@@ -354,6 +376,7 @@ pub(crate) fn read_monitor_sidecar_readonly(
     };
 
     let mut degraded = false;
+    let mut meta_corrupt = false;
 
     let meta = match read_bounded_json_strict::<MonitorMeta>(
         &run_dir,
@@ -365,12 +388,14 @@ pub(crate) fn read_monitor_sidecar_readonly(
                 Some(m)
             } else {
                 degraded = true;
+                meta_corrupt = true;
                 None
             }
         }
         Ok(None) => None,
         Err(_) => {
             degraded = true;
+            meta_corrupt = true;
             None
         }
     };
@@ -402,6 +427,7 @@ pub(crate) fn read_monitor_sidecar_readonly(
 
     LoadedMonitorSidecar {
         meta,
+        meta_corrupt,
         live,
         liveness,
         degraded,
@@ -418,6 +444,140 @@ pub(crate) fn read_last_preflight_error_readonly(base_path: &Path) -> Option<Las
     .ok()??;
     err.validate().ok()?;
     Some(err)
+}
+
+/// Strictly read-only loader for an optional display-only full-text sidecar file under
+/// `<store_root>/.pairtern/monitor/<run_id>/display_<kind>.json`.
+///
+/// Never creates, modifies, or deletes any file or directory. Rejects symlinks, junctions,
+/// reparse points, case aliases, non-regular files, oversized payloads, NUL bytes, UTF-8 BOM,
+/// invalid UTF-8, duplicate JSON keys, and unknown schema fields.
+pub(crate) fn read_monitor_display_readonly(
+    base_path: &Path,
+    run_id: &RunId,
+    kind: MonitorDisplayKind,
+) -> Result<Option<MonitorDisplayRecord>, &'static str> {
+    let run_dir = match resolve_existing_run_monitor_dir_readonly(base_path, run_id) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Ok(None),
+        Err("unsafe_base_path" | "unsafe_reparse_point" | "case_alias_conflict" | "not_a_dir") => {
+            return Err("unsafe_path");
+        }
+        Err(_) => return Err("io_error"),
+    };
+
+    let file_name = monitor_display_file_name(kind);
+    let Some((path, meta)) = (match find_exact_child_safe(&run_dir, file_name) {
+        Ok(found) => found,
+        Err("unsafe_reparse_point" | "case_alias_conflict") => return Err("unsafe_path"),
+        Err(_) => return Err("io_error"),
+    }) else {
+        return Ok(None);
+    };
+
+    if !meta.is_file() {
+        return Err("unsafe_path");
+    }
+    if meta.len() > MAX_MONITOR_DISPLAY_BYTES {
+        return Err("too_large");
+    }
+
+    let file = File::open(&path).map_err(|_| "io_error")?;
+    let handle_meta = file.metadata().map_err(|_| "io_error")?;
+    if is_reparse_or_symlink(&handle_meta) || !handle_meta.is_file() {
+        return Err("unsafe_path");
+    }
+
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_MONITOR_DISPLAY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "io_error")?;
+    if buf.len() as u64 > MAX_MONITOR_DISPLAY_BYTES {
+        return Err("too_large");
+    }
+    if buf.contains(&0) {
+        return Err("invalid_encoding");
+    }
+    let text = String::from_utf8(buf).map_err(|_| "invalid_encoding")?;
+    if text.starts_with('\u{FEFF}') {
+        return Err("invalid_encoding");
+    }
+    reject_duplicate_json_keys(&text).map_err(|_| "corrupt_json")?;
+    serde_json::from_str::<MonitorDisplayRecord>(&text)
+        .map(Some)
+        .map_err(|_| "invalid_schema")
+}
+
+/// Strictly read-only helper that reads one canonical formal protocol record
+/// (`run.json`, `delivery.json`, or `resolution.json`), verifies it parses identically to the
+/// already-validated `expected` record without duplicate JSON keys, and returns the exact SHA-256
+/// digest of those verified on-disk bytes.
+pub(crate) fn read_verified_formal_record_digest_readonly<T>(
+    base_path: &Path,
+    run_id: &RunId,
+    file_name: &str,
+    expected: &T,
+) -> Result<Option<Digest>, &'static str>
+where
+    T: DeserializeOwned + PartialEq,
+{
+    if !matches!(file_name, RUN_FILE | DELIVERY_FILE | RESOLUTION_FILE) {
+        return Err("disallowed_formal_file");
+    }
+    if !verify_monitor_query_base_path(base_path).map_err(|_| "unsafe_path")? {
+        return Ok(None);
+    }
+    let Some((store_dir, store_meta)) = find_exact_child_safe(base_path, STORE_DIR_NAME)? else {
+        return Ok(None);
+    };
+    if !store_meta.is_dir() {
+        return Err("unsafe_path");
+    }
+    let Some((runs_dir, runs_meta)) = find_exact_child_safe(&store_dir, RUNS_DIR_NAME)? else {
+        return Ok(None);
+    };
+    if !runs_meta.is_dir() {
+        return Err("unsafe_path");
+    }
+    let Some((run_dir, run_meta)) = find_exact_child_safe(&runs_dir, run_id.as_str())? else {
+        return Ok(None);
+    };
+    if !run_meta.is_dir() {
+        return Err("unsafe_path");
+    }
+    let Some((path, meta)) = find_exact_child_safe(&run_dir, file_name)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err("unsafe_path");
+    }
+    if meta.len() > MAX_FORMAL_RECORD_HASH_BYTES {
+        return Err("formal_record_too_large");
+    }
+
+    let file = File::open(&path).map_err(|_| "io_error")?;
+    let handle_meta = file.metadata().map_err(|_| "io_error")?;
+    if is_reparse_or_symlink(&handle_meta) || !handle_meta.is_file() {
+        return Err("unsafe_path");
+    }
+
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_FORMAL_RECORD_HASH_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "io_error")?;
+    if buf.len() as u64 > MAX_FORMAL_RECORD_HASH_BYTES {
+        return Err("formal_record_too_large");
+    }
+    if buf.contains(&0) {
+        return Err("formal_record_corrupt");
+    }
+    let text = String::from_utf8(buf.clone()).map_err(|_| "formal_record_corrupt")?;
+    reject_duplicate_json_keys(&text).map_err(|_| "formal_record_corrupt")?;
+    let parsed: T = serde_json::from_str(&text).map_err(|_| "formal_record_corrupt")?;
+    if &parsed != expected {
+        return Err("formal_record_changed");
+    }
+    Ok(Some(compute_sha256_digest(&buf)))
 }
 
 /// Writes `meta.json` once (exclusive creation) inside `<store_root>/.pairtern/monitor/<run_id>/`.

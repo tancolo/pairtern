@@ -9,7 +9,7 @@ PairTern 观测模块为 Windows 个人开发者提供严格只读、厂商中�
 - **L0 · 正式协议事实（唯一真源）**：复用 `<store_root>/.pairtern/runs/<run_id>/` 下的正式记录、`.pairtern/artifacts/<run_id>/result.json` 的严格哈希与绑定校验，以及 `.pairtern/notifications/<run_id>/` 通知记录。观测模块绝不在 `runs/<run_id>/` 内新增任何文件，也不改变正式记录白名单与绑定约束。正式状态（`inconsistent`、`completed`、`ack_pending`、`review_claimed`、`explanation_claimed`、`awaiting_review`、`awaiting_explanation`）始终优先于临时观测侧车。
 - **L1 · 厂商中性观测层（`src/monitor.rs`、`src/monitor_storage.rs`）**：`MonitorMeta`、`MonitorLive`、`ParsedMonitorEvent`、`NormalizedMonitorEvent`（含向后兼容的可选 `step_id` 与 `step_lifecycle`）、`MonitorSnapshot`、`DisplayStatus` 均保持厂商中性。步骤关联仅依据结构化 `(step_id, step_lifecycle)`，坚持完成优先、有界去重与未知安全降级（绝不从展示文案反解析）。全部监控侧车 I/O 隔离在独立后台线程内完成；正式调度/管道线程绝不等待落盘、持锁或线程退出。同一套快照、终端与 Web 看板同时适用于 `Codex × Gemini`、`Claude × Codex CLI` 或未知双方。
 - **L2 · AGY 实时翻译层（`src/live.rs`）**：仅限严格纯函数 `parse_agy_live_event(line: &[u8]) -> Option<ParsedMonitorEvent>`，绝不读取系统时钟或全局状态，仅提取可选源时间戳与结构化中性事实；在真实执行 `stdout` 管道按 8 KiB 增量读取并经非阻塞 `try_send` 投递，绝不阻塞正式读取、不分析 Shell 语义、不推断测试通过，也不把流内 `result` 当作正式交付。
-- **内置 Local Web 与启动层（`src/monitor_web.rs`、`src/monitor_launch.rs`、`src/monitor_stores.rs`、`assets/monitor.html`）**：通过 `include_str!` 内嵌单页离线中文界面，仅用 `std::net::TcpListener` 绑定 `127.0.0.1:0`，仅提供 `GET /` 与 `GET /api/snapshot`。前端只消费 L1 JSON，不在浏览器解析厂商流或重建正式状态逻辑。
+- **内置 Local Web 与启动层（`src/monitor_web.rs`、`src/monitor_launch.rs`、`src/monitor_stores.rs`、`assets/monitor.html`）**：通过 `include_str!` 内嵌单页离线中文界面，仅用 `std::net::TcpListener` 绑定 `127.0.0.1:0`，仅提供 `GET /`、`GET /api/snapshot` 与 `GET /api/detail`。前端只消费 L1 JSON，不在浏览器解析厂商流或重建正式状态逻辑。
 
 ## 侧车存储（`<store_root>/.pairtern/monitor/<run_id>/`）
 
@@ -21,6 +21,7 @@ PairTern 观测模块为 Windows 个人开发者提供严格只读、厂商中�
 | `alive.lock` | Windows 安全 `OpenOptionsExt::share_mode(0)` 独占锁 | 严格由独立后台线程获取与释放（绝不阻塞正式调度线程，绝不清理工作树锁）。只读探测以 OS 错误 32 判定持锁（仅证明调度端存活，不推断执行端活跃）；仅当残留锁可打开且复核正式状态仍为 `created` 无交付时才提示疑似中断。 |
 | `live.json` | `pairtern.monitor.live.v1`，`< 16384` 字节 | 临时可降级观测（`untrusted_provisional: true`），记录单调阶段、观测步数、当前活动步、最多 15 条近期事件（每条 UTF-8 `<= 120` 字节）、截断与丢弃计数；采用同目录唯一临时文件原子替换。 |
 | `last_preflight_error.json` | `pairtern.monitor.preflight_error.v1`，`<= 2048` 字节（可选） | 仅当存在合法文件、使用白名单诊断码、在 10 分钟内且晚于最新正式建档时间时只读展示；CLI 预检失败保持严格零写入。 |
+| `display_task.json` / `display_delivery.json` / `display_review.json` | `pairtern.monitor.display.v1`，单文件 `<= 16384` 字节（可选） | 由受信本地编排方按阶段独立准备的非权威展示纯文本副本，分别与正式 `run.json`、`delivery.json`、`resolution.json` 的精确 SHA-256 及绑定字段绑定。监控绝不写入；文件缺失、未达阶段或校验失败时自动安全回退到只读摘要或不可用态。 |
 
 读端严格校验根目录及其祖先、精确大小写组件名、常规文件属性、字节上限与跨 `run_id` 一致性，拒绝符号链接、联接点与重解析点，**绝不创建任何文件或目录**。损坏或异常侧车均安全降级，绝不影响正式状态。
 
@@ -70,11 +71,57 @@ pairtern --store-root D:\private-store monitor --cli
 
 ## 内置 Local Web 安全与生命周期约束
 
-- **仅 IPv4 环回与双路由白名单**：仅 `std::net::TcpListener::bind("127.0.0.1:0")`，仅允许 `GET /` 与 `GET /api/snapshot`（支持可选 `?store=<不透明标识>` 与轻量 `?keepalive=1`）。非 `GET` 方法一律返回 `405 Method Not Allowed`（`Allow: GET`）；拒绝请求体（`Content-Length`、`Transfer-Encoding` 或多余尾随字节）及重复/冲突关键头（`400`）；缺失或重复 `Host` 返回 `400`，`Host` 非精确 `127.0.0.1:<port>` 返回 `403`；非法 `Origin` 或跨站 `Sec-Fetch-Site`（仅允许 `same-origin` 或 `none`）返回 `403`。其他任意路径或参数均拒绝且绝不回显路径或敏感信息。
+- **仅 IPv4 环回与三路由白名单**：仅 `std::net::TcpListener::bind("127.0.0.1:0")`，仅允许 `GET /`、`GET /api/snapshot`（支持可选 `?store=<不透明标识>` 与轻量 `?keepalive=1`）以及 `GET /api/detail?store=<不透明标识>&run=<run_id>&kind=<task|delivery|files|review>`。非 `GET` 方法一律返回 `405 Method Not Allowed`（`Allow: GET`）；拒绝请求体（`Content-Length`、`Transfer-Encoding` 或多余尾随字节）及重复/冲突关键头（`400`）；缺失或重复 `Host` 返回 `400`，`Host` 非精确 `127.0.0.1:<port>` 返回 `403`；非法 `Origin` 或跨站 `Sec-Fetch-Site`（仅允许 `same-origin` 或 `none`）返回 `403`。其他任意路径、缺失/重复/未知参数、跨根或过期标识均拒绝，且绝不回显路径、run_id 或敏感信息，也不延长服务寿命。
 - **严苛安全响应头与全离线渲染**：禁止发送任何 CORS 头；全部响应均带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与严格 CSP（`default-src 'none'; connect-src 'self'; script-src 'sha256-...'; style-src 'sha256-...'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'`）。`assets/monitor.html` 全离线零外链、无第三方字体/CDN、无内联 `style` 属性、严禁 `innerHTML` 拼接（动态文本一律经 `createElement` + `textContent` 安全渲染）。
-- **连接与防慢速攻击上限**：请求头上限 4096 字节（`431`），单请求绝对期限 3 秒（`408`），最多 8 个并发连接（第 9 个返回 `503`）。非法/被拒请求绝不延长服务寿命。
-- **按根隔离的短周期共享缓存**：`/api/snapshot` 按规范存储根隔离维护短周期内存快照缓存，并发客户端同时刷新时共享一次磁盘扫描与哈希校验，绝不跨根串数据。
+- **连接与防慢速攻击上限**：请求头上限 4096 字节（`431`），单请求绝对期限 3 秒（`408`），最多 8 个并发连接（第 9 个返回 `503`）。`/api/detail` 响应体另设 `<= 49152` 字节硬上限。非法/被拒请求绝不延长服务寿命。
+- **按根隔离与详情防串根复用**：`/api/snapshot` 按规范存储根隔离维护短周期内存快照缓存；`/api/detail` 每次均按最新合法根重新解析 `store` 标识、核验目标 `run_id` 在当前快照中可见并直接只读校验正式记录，不跨根缓存、不复用过期响应，且不触发额外目录扫描扩权或任意文件打开。
 - **自动退出与页面隐藏/冻结处理**：启动后最多等待 30 秒首次有效连接；连接后距最后一次有效客户端活动满 60 秒自动退出并释放端口。页面可见时每 2.5 秒刷新；隐藏时暂停完整快照，仅通过既有 `GET /api/snapshot?keepalive=1` 低频轻量保活。若长时间后台冻结导致服务已退出，恢复前台时立即标记旧画面为“服务已退出 · 非实时”，明确提示重新双击打开，绝不把旧数据当作实时状态。关闭看板窗口绝不影响后台派发任务完成交付与通知。
+
+## 只读详情接口（`GET /api/detail`）与可选展示正文副本
+
+`GET /api/detail?store=<token>&run=<run_id>&kind=<task|delivery|files|review>` 为四个查看入口提供与正式运行严格绑定的只读数据（schema：`pairtern.monitor.detail.v1`）：
+
+- **显式内容类型、来源与时间**：返回固定包含 `detail.content_type`（`full_text` | `summary` | `unavailable`）、`detail.content_source`（`display_copy` | `formal_and_monitor_meta` | `formal_record` | `verified_artifact` | `unavailable`）、`detail.content_timestamp`、`detail.formal_timestamp`、`detail.state_code`、`detail.state_note` 与 `detail.display_copy`（含 `state: loaded | absent | fallback_invalid | blocked_stage | not_supported` 与 `non_authoritative: true`）。`detail.full_text` 仅在 `content_type == "full_text"` 时出现；前端绝不会将只读摘要或不可用提示冒充完整正文。
+- **四类只读摘要边界**：
+  - `task`：基于正式 `run.json` 与已校验 `meta.json`，展示已验证 `task_code`、`task_title`、编排/执行参与者及模型、`started_at`/`created_at`、`timeout_secs`、工作区基名与许可范围预览（`allowed_count`/`allowed_preview`/`allowed_truncated`），明确区分 `ready`、`metadata_missing`、`metadata_corrupt` 与 `inconsistent`。绝不读取或暴露原始 `prompt`、`origin_thread_id` 或工作树绝对路径。
+  - `delivery`：仅在正式交付已落盘且通过 `result.json` 严格哈希与绑定校验后输出摘要，明确区分 `delivery_succeeded`、`delivery_failed`、`not_delivered`、`artifact_missing`、`artifact_corrupt` 与 `inconsistent`。提供变更文件数与分类计数、白名单主机结构检查与观测统计，并固定标注 `self_reported_tests_are_not_acceptance: true`（绝不把自报测试或通知视为验收，绝不暴露原始提案/回答文本或命令原文）。
+  - `files`：仅从已严格校验的工作树交付提取安全相对路径与变更类别，显式标注 `total_files`、`shown_files`、`truncated`、`omitted_files`、`max_files`（上限 64 条）与 `kind_counts`，明确区分 `ready`、`not_delivered`、`delivery_failed`、`artifact_missing`、`artifact_corrupt`、`not_applicable`（非工作树模式）与 `inconsistent`。`files` 不支持自由文本展示副本。
+  - `review`：仅展示正式决定（`accepted`/`rejected`/`failure_explained`）、阶段时间（`claimed_at`/`resolved_at`/`acknowledged_at`）、待办动作（含 `verify_ack_only`）与未合并/未整合边界（`not_merged_by_default: true`、`merge_boundary_note`），明确区分 `not_delivered`、`not_reviewed`、`awaiting_explanation`、`review_in_progress`、`explanation_in_progress`、`ack_pending`、`completed` 与 `inconsistent`。绝不读取或暴露 `resolution.json` 内的 `reason` 或 `evidence` 原文。
+
+### 受信本地编排方如何准备可选展示副本与摘要回退
+
+若需要为同一运行提供可供看板阅读的非权威完整纯文本，必须由**受信本地编排方**在既有监控侧车目录 `<store_root>/.pairtern/monitor/<run_id>/` 下独立准备固定文件名（严禁向 `.pairtern/runs/<run_id>/` 添加任何文件；PairTern 监控进程绝不自动生成或改写这些文件）：
+
+- 任务正文：`display_task.json`（绑定 `runs/<run_id>/run.json` 字节 SHA-256、`task_id`、`input_digest`）
+- 交付正文：`display_delivery.json`（仅在正式交付落盘且产物通过严格校验后允许展示，绑定 `runs/<run_id>/delivery.json` 字节 SHA-256、`task_id`、`input_digest`、`message_id`、`payload_digest`、`delivery_outcome`）
+- 复核正文：`display_review.json`（仅在正式 `resolution.json` 已落盘且进入 `ack_pending` 或 `completed` 阶段后允许展示，绑定 `runs/<run_id>/resolution.json` 字节 SHA-256、`task_id`、`input_digest`、`message_id`、`payload_digest`、`delivery_outcome`、`resolution_decision`）
+
+约束与安全校验：单文件上限 `16384` 字节，正文 `text` 上限 `12288` UTF-8 字节且最多 `200` 行；仅接受无 BOM、无 NUL 的纯 UTF-8 文本与 `\n` 换行，拒绝重复 JSON 键、未知字段、重解析点/符号链接/联接点、大小写别名、控制字符（含 `\r`、`\t`、ANSI 转义）、双向覆盖字符、替换字符 `\u{FFFD}`、凭据/令牌模式、JWT、UUID/`CODEX_THREAD_ID` 与绝对或穿越路径。
+
+- **无展示副本时**：保持既有行为，返回 `content_type: "summary"` 与 `display_copy.state: "absent"`（未达阶段或产物缺失/损坏则返回 `unavailable`）。
+- **展示副本未达阶段、被篡改、超限或含敏感内容时**：监控绝不抛出原文，也绝不通过本机猜测路径回溯原始 `prompt`/回答/复核理由；未达阶段时直接标记 `display_copy.state: "blocked_stage"`，校验失败时标记 `display_copy.state: "fallback_invalid"`（附安全通用 `rejection_code`）并自动回退为对应的只读摘要。
+
+`display_task.json` 示例（`pairtern.monitor.display.v1`）：
+
+```json
+{
+  "schema": "pairtern.monitor.display.v1",
+  "run_id": "run-demo-01",
+  "kind": "task",
+  "authority": "non_authoritative_display_copy",
+  "prepared_by": "Codex",
+  "prepared_at": "2026-04-01T12:00:05Z",
+  "binding": {
+    "record_file": "run.json",
+    "record_sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "task_id": "task-development-v1",
+    "input_digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  },
+  "text": "TASK-043-PTERN-M38C-DETAILS-V1\n目标：为监控看板提供只读详情数据与可选展示副本校验。\n说明：本副本仅作非权威展示，正式事实以 runs 记录为准。"
+}
+```
+
+`display_delivery.json` 需在 `binding` 中额外填写与 `delivery.json` 一致的 `message_id`、`payload_digest` 与 `delivery_outcome`；`display_review.json` 需再额外填写与 `resolution.json` 一致的 `resolution_decision`。
 
 ## Windows 双击入口与已知根定位
 
