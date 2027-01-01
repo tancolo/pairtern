@@ -297,12 +297,22 @@ pub(crate) fn handle_handoff(args: &[&str], explicit_store_root: Option<&Path>) 
                         return ExitCode::from(1);
                     }
                 };
+                let register_known_store = explicit_store_root.is_some();
                 let result = if action == "bundle" {
                     let text = prompt.trim_end_matches(['\r', '\n']);
-                    pairtern::bundle::verify(&cwd, text)
-                        .and_then(|_| pairtern::native::develop_bundle(&store_root, text))
+                    pairtern::bundle::verify(&cwd, text).and_then(|_| {
+                        pairtern::native::develop_bundle_with_store_registration(
+                            &store_root,
+                            text,
+                            register_known_store,
+                        )
+                    })
                 } else {
-                    pairtern::native::develop(&store_root, &prompt)
+                    pairtern::native::develop_with_store_registration(
+                        &store_root,
+                        &prompt,
+                        register_known_store,
+                    )
                 };
                 match result {
                     Ok(report) => start_output(action, Ok(report)),
@@ -326,12 +336,19 @@ pub(crate) fn handle_handoff(args: &[&str], explicit_store_root: Option<&Path>) 
             let exec = match read_bounded_stdin(io::stdin()) {
                 Ok(bytes) => match pairtern::native::worktree::parse_worktree_request(&bytes) {
                     Ok(req) => match resolve_handoff_store_root(explicit_store_root) {
-                        Ok(store_root) => match pairtern::native::run_worktree(&store_root, &req) {
-                            Ok(report) => start_output("worktree", Ok(report)),
-                            Err(code) => {
-                                HandoffCliOutput::error("worktree", code).into_execution(1)
+                        Ok(store_root) => {
+                            let register_known_store = explicit_store_root.is_some();
+                            match pairtern::native::run_worktree_with_store_registration(
+                                &store_root,
+                                &req,
+                                register_known_store,
+                            ) {
+                                Ok(report) => start_output("worktree", Ok(report)),
+                                Err(code) => {
+                                    HandoffCliOutput::error("worktree", code).into_execution(1)
+                                }
                             }
-                        },
+                        }
                         Err(code) => HandoffCliOutput::error("worktree", code).into_execution(1),
                     },
                     Err(code) => HandoffCliOutput::error("worktree", code).into_execution(2),

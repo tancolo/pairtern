@@ -22,7 +22,7 @@ Usage:
   pairtern status <RUN_ID>
   pairtern pending [--json | --summary]
   pairtern monitor-snapshot [--limit <N>]
-  pairtern monitor --cli
+  pairtern monitor [--no-open | --cli]
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
   pairtern --store-root <DIR> <status|pending|monitor-snapshot|monitor|simulate|handoff> ...
   pairtern handoff pack                  Preview selected Rust source ranges from stdin
@@ -55,6 +55,8 @@ Read-only commands (never create or modify files or directories):
   pending --summary  Count runs by state without exposing identifiers
   monitor-snapshot [--limit <N>]
                      Output unified vendor-neutral JSON snapshot without CODEX_THREAD_ID
+  monitor [--no-open]
+                     Read-only local loopback Web dashboard (Edge --app or URL with --no-open)
   monitor --cli      Read-only terminal view refreshing every 2 seconds (Ctrl+C to exit)
 
 Offline simulation command (writes local .pairtern/ under store root):
@@ -334,7 +336,7 @@ fn run_cli() -> ExitCode {
         ["monitor-snapshot", rest @ ..] => {
             monitor_cli::handle_monitor_snapshot(rest, store_root.as_deref())
         }
-        ["monitor", rest @ ..] => monitor_cli::handle_monitor_cli(rest, store_root.as_deref()),
+        ["monitor", rest @ ..] => handle_monitor_dispatch(rest, store_root.as_deref()),
         ["simulate", rest @ ..] => handle_simulate(rest, store_root.as_deref()),
         ["handoff", rest @ ..] => handoff_cli::handle_handoff(rest, store_root.as_deref()),
         ["verify", "format"] => {
@@ -356,6 +358,51 @@ fn run_cli() -> ExitCode {
         [unknown, ..] => {
             eprintln!("Error: unknown or unsupported command '{unknown}'.");
             eprintln!("Run `pairtern --help` for usage.");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn handle_monitor_dispatch(args: &[&str], store_root: Option<&Path>) -> ExitCode {
+    match pairtern::monitor_web::parse_monitor_args(args) {
+        Ok(pairtern::monitor_web::MonitorCliMode::Cli) => {
+            monitor_cli::handle_monitor_cli(args, store_root)
+        }
+        Ok(pairtern::monitor_web::MonitorCliMode::Web { .. }) => {
+            let cwd = match env::current_dir() {
+                Ok(dir) => dir,
+                Err(_) => {
+                    eprintln!("Error: failed to resolve store root (cwd_unavailable).");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Some(root) = store_root {
+                if validate_existing_store_root_path(root, false).is_err() {
+                    eprintln!("Error: failed to resolve store root (invalid_store_root).");
+                    return ExitCode::from(1);
+                }
+            } else {
+                let cwd_ok = cwd
+                    .to_str()
+                    .ok_or("invalid_store_root")
+                    .and_then(|s| validate_store_root_syntax(s).map_err(|_| "invalid_store_root"))
+                    .and_then(|_| validate_existing_store_root_path(&cwd, true));
+                if let Err(code) = cwd_ok {
+                    eprintln!("Error: failed to resolve store root ({code}).");
+                    return ExitCode::from(1);
+                }
+            }
+            match pairtern::monitor_web::run_monitor_web_cli(args, store_root, &cwd) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => {
+                    eprintln!("Error: failed to start monitor web ({code}).");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(_) => {
+            eprintln!("Error: `monitor` accepts no flags, `--no-open`, or `--cli`.");
+            eprintln!("Usage: pairtern [--store-root <DIR>] monitor [--no-open | --cli]");
             ExitCode::from(2)
         }
     }

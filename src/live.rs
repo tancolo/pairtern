@@ -1262,7 +1262,12 @@ fn load_profile_from_home(home: &Path) -> Check<(PathBuf, Profile)> {
 }
 
 /// Only a trusted local caller supplies the process environment and private home.
-fn launch(base: &Path, prompt: Option<&str>, mode: &str) -> Check<Option<HandoffStartReport>> {
+fn launch_inner(
+    base: &Path,
+    prompt: Option<&str>,
+    mode: &str,
+    register_known_store: bool,
+) -> Check<Option<HandoffStartReport>> {
     let raw = variable("CODEX_THREAD_ID")?;
     let binding = OriginBinding::resolve(Some(&raw)).map_err(|_| "origin_invalid")?;
     let home = PathBuf::from(variable("USERPROFILE")?);
@@ -1299,6 +1304,17 @@ fn launch(base: &Path, prompt: Option<&str>, mode: &str) -> Check<Option<Handoff
         let Some(prompt) = prompt else {
             return Ok(None);
         };
+        let on_run_created = if register_known_store {
+            let home_for_reg = home.clone();
+            Some(Box::new(move |store_base: &Path| {
+                crate::monitor_stores::spawn_register_known_store(
+                    home_for_reg,
+                    store_base.to_path_buf(),
+                );
+            }) as crate::development::OnRunCreatedHook)
+        } else {
+            None
+        };
         let monitor = MonitorLaunchSpec {
             mode: mode.to_string(),
             orchestrator: MonitorActor::sanitized("codex", "Codex", None),
@@ -1309,6 +1325,7 @@ fn launch(base: &Path, prompt: Option<&str>, mode: &str) -> Check<Option<Handoff
             line_parser: Some(parse_agy_live_event),
             session_config: None,
             session_hooks: None,
+            on_run_created,
         };
         let job = Job::MonitoredLive {
             prompt,
@@ -1326,23 +1343,39 @@ fn launch(base: &Path, prompt: Option<&str>, mode: &str) -> Check<Option<Handoff
 }
 
 pub fn develop(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
+    develop_with_store_registration(base, prompt, false)
+}
+
+pub fn develop_with_store_registration(
+    base: &Path,
+    prompt: &str,
+    register_known_store: bool,
+) -> Check<HandoffStartReport> {
     require(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
     )?;
-    launch(base, Some(prompt), "develop")?.ok_or("missing_delivery")
+    launch_inner(base, Some(prompt), "develop", register_known_store)?.ok_or("missing_delivery")
 }
 
 pub fn develop_bundle(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
+    develop_bundle_with_store_registration(base, prompt, false)
+}
+
+pub fn develop_bundle_with_store_registration(
+    base: &Path,
+    prompt: &str,
+    register_known_store: bool,
+) -> Check<HandoffStartReport> {
     require(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
     )?;
-    launch(base, Some(prompt), "bundle")?.ok_or("missing_delivery")
+    launch_inner(base, Some(prompt), "bundle", register_known_store)?.ok_or("missing_delivery")
 }
 
 pub fn doctor() -> Check<()> {
-    launch(Path::new("."), None, "doctor").map(|_| ())
+    launch_inner(Path::new("."), None, "doctor", false).map(|_| ())
 }
 
 /// Offline helper that executes a monitored proposal (`develop` or `bundle`) with injected
@@ -1364,6 +1397,41 @@ where
     W: FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, &'static str>,
     S: FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation,
 {
+    execute_proposal_monitored_with_on_run_created(
+        base,
+        origin,
+        run_id,
+        mode,
+        prompt,
+        orchestrator,
+        executor,
+        None::<fn(&Path)>,
+        worker,
+        send,
+    )
+}
+
+/// Offline helper that executes a monitored proposal (`develop` or `bundle`) with an optional
+/// post-`create_run` callback invoked before the worker begins (used to verify Scheme B
+/// asynchronous explicit-store registration offline).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_proposal_monitored_with_on_run_created<W, S, R>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: crate::RunId,
+    mode: &str,
+    prompt: &str,
+    orchestrator: MonitorActor,
+    executor: MonitorActor,
+    on_run_created: Option<R>,
+    worker: W,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    W: FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, &'static str>,
+    S: FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation,
+    R: FnOnce(&Path) + Send + 'static,
+{
     require(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
@@ -1378,6 +1446,8 @@ where
         line_parser: Some(parse_agy_live_event),
         session_config: None,
         session_hooks: None,
+        on_run_created: on_run_created
+            .map(|cb| Box::new(cb) as crate::development::OnRunCreatedHook),
     };
     let job = Job::MonitoredLive {
         prompt,
@@ -1423,6 +1493,7 @@ where
         line_parser: Some(parse_agy_live_event),
         session_config: Some(session_config),
         session_hooks: Some(session_hooks),
+        on_run_created: None,
     };
     let job = Job::MonitoredLive {
         prompt,

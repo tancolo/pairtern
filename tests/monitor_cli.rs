@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +15,11 @@ use pairtern::monitor::{
     CLI_MAX_HISTORY_RUNS, CLI_MAX_RECENT_EVENTS, MONITOR_SNAPSHOT_SCHEMA, MonitorActor,
     MonitorAggregator, MonitorEventKind, MonitorMeta, NormalizedMonitorEvent,
 };
+use pairtern::monitor_launch::LaunchOutcome;
 use pairtern::monitor_storage::{write_monitor_live_atomic, write_monitor_meta_once};
+use pairtern::monitor_web::{
+    MonitorCliMode, MonitorServerConfig, parse_monitor_args, start_monitor_web_routed_with_deps,
+};
 use pairtern::{
     ACK_FILE, ARTIFACT_FILE, ARTIFACTS_DIR_NAME, AckRecord, CLAIM_FILE, ClaimRecord, DELIVERY_FILE,
     DeliveryRecord, MessageId, NonEmptyText, PROTOCOL_VERSION, RESOLUTION_FILE, RUN_FILE,
@@ -264,16 +269,25 @@ fn p1_16_cli_without_codex_thread_id_and_store_root_matrix() {
     assert!(!missing_store.exists());
 
     // 3. Invalid arguments, relative paths, UNC paths -> exit 2, zero writes.
+    // V2-01 migration: bare `monitor` is now a valid Local Web entry (covered in v2_01 test below);
+    // all remaining invalid flags, extra args, and illegal store-root paths keep exit 2 & zero writes.
     for bad_args in [
         &["monitor-snapshot", "--unknown"][..],
         &["monitor-snapshot", "--limit", "0"][..],
         &["monitor-snapshot", "--limit", "abc"][..],
-        &["monitor"][..],
         &["monitor", "--web"][..],
         &["monitor", "--cli", "--extra"][..],
+        &["monitor", "--no-open", "--extra"][..],
+        &["monitor", "--no-open", "--cli"][..],
         &["--store-root", r".\relative-store", "monitor-snapshot"][..],
         &["--store-root", r"\\server\share\store", "monitor-snapshot"][..],
         &["--store-root", r"\\server\share\store", "monitor", "--cli"][..],
+        &[
+            "--store-root",
+            r"\\server\share\store",
+            "monitor",
+            "--no-open",
+        ][..],
     ] {
         let out = run_pairtern_no_thread(&other_cwd, bad_args);
         assert_eq!(
@@ -611,4 +625,158 @@ fn r5_cli_chinese_frame_renders_without_session_env_and_exits_cleanly() {
     assert!(text.contains("通知非验收"));
     assert!(text.contains("裁决已接受/已处理与合并整合分离"));
     assert!(text.contains("每 2 秒只读刷新"));
+}
+
+#[test]
+fn v2_01_bare_monitor_routes_to_web_offline_stub_and_no_open_loopback_live() {
+    let fx = ScopedDir::new("v2-01");
+    let empty_cwd = fx.path().join("empty-cwd");
+    let empty_home = fx.path().join("empty-home");
+    fs::create_dir_all(&empty_cwd).unwrap();
+    fs::create_dir_all(&empty_home).unwrap();
+
+    // 1. Shared CLI router proves bare `monitor` routes to Web, `--no-open` routes to Web(no_open=true),
+    //    `--cli` routes to Cli, and invalid flags are rejected.
+    assert_eq!(
+        parse_monitor_args(&[]),
+        Ok(MonitorCliMode::Web { no_open: false })
+    );
+    assert_eq!(
+        parse_monitor_args(&["--no-open"]),
+        Ok(MonitorCliMode::Web { no_open: true })
+    );
+    assert_eq!(parse_monitor_args(&["--cli"]), Ok(MonitorCliMode::Cli));
+    assert!(parse_monitor_args(&["--web"]).is_err());
+    assert!(parse_monitor_args(&["--cli", "--extra"]).is_err());
+
+    // 2. Offline launch stub through the exact same CLI router: proves bare `monitor` in an empty
+    //    directory without CODEX_THREAD_ID and without any store serves Web HTML & empty/picker state
+    //    with zero writes and without launching any real browser.
+    let mut printed_url = String::new();
+    let mut launched_url = String::new();
+    let (handle, outcome) = start_monitor_web_routed_with_deps(
+        &[],
+        None,
+        &empty_cwd,
+        Some(empty_home.clone()),
+        MonitorServerConfig::default(),
+        |u| printed_url = u.to_string(),
+        |u, _explicit| {
+            launched_url = u.to_string();
+            LaunchOutcome::EdgeApp {
+                executable: PathBuf::from(r"C:\Synthetic\msedge.exe"),
+            }
+        },
+    )
+    .expect("bare monitor routes to Web");
+
+    assert!(printed_url.starts_with("http://127.0.0.1:"));
+    assert_eq!(launched_url, printed_url);
+    assert!(matches!(outcome, Some(LaunchOutcome::EdgeApp { .. })));
+
+    let port = handle.port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let resp_text = String::from_utf8(raw).unwrap();
+    assert!(resp_text.starts_with("HTTP/1.1 200 OK"));
+    let (_, body) = resp_text.split_once("\r\n\r\n").unwrap();
+    let val: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["selection_required"], true);
+    assert!(val["snapshot"].is_null());
+    assert_eq!(val["known_stores"].as_array().unwrap().len(), 0);
+    assert!(!empty_cwd.join(STORE_DIR_NAME).exists());
+    assert!(!empty_home.join(".pairtern-live").exists());
+
+    handle.shutdown();
+    handle.join();
+
+    // 3. Real `pairtern monitor --no-open` child process in isolated env (no CODEX_THREAD_ID,
+    //    synthetic USERPROFILE, empty cwd) binds 127.0.0.1:<port>, prints URL, serves HTTP, zero writes.
+    let mut child = isolated_pairtern_cmd(&empty_cwd)
+        .env("USERPROFILE", &empty_home)
+        .args(["monitor", "--no-open"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pairtern monitor --no-open");
+
+    let stdout_pipe = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut url_line = String::new();
+    reader
+        .read_line(&mut url_line)
+        .expect("read loopback URL line");
+    let trimmed_url = url_line.trim();
+    assert!(
+        trimmed_url.starts_with("http://127.0.0.1:") && trimmed_url.ends_with('/'),
+        "unexpected URL line: {trimmed_url:?}"
+    );
+    let live_port: u16 = trimmed_url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .expect("valid ephemeral port");
+
+    let mut live_stream = TcpStream::connect(("127.0.0.1", live_port)).expect("connect live port");
+    live_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    live_stream
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{live_port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut live_raw = Vec::new();
+    live_stream.read_to_end(&mut live_raw).unwrap();
+    let live_text = String::from_utf8(live_raw).unwrap();
+    assert!(live_text.starts_with("HTTP/1.1 200 OK"));
+    assert!(live_text.contains("Cache-Control: no-store"));
+    assert!(live_text.contains("X-Content-Type-Options: nosniff"));
+    assert!(live_text.contains("PairTern 本地看板"));
+
+    child.kill().expect("stop monitor --no-open");
+    let _ = child.wait().expect("reap monitor --no-open");
+    assert!(!empty_cwd.join(STORE_DIR_NAME).exists());
+    assert!(!empty_home.join(".pairtern-live").exists());
+
+    // 4. Junction cwd/store-root rejected for `monitor --no-open` with exit 1 and zero writes.
+    let junc_path = fx.path().join("junc-web");
+    let mk = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junc_path.to_str().unwrap(),
+            empty_cwd.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(mk.success());
+    let out_junc = run_pairtern_no_thread(
+        &empty_cwd,
+        &[
+            "--store-root",
+            junc_path.to_str().unwrap(),
+            "monitor",
+            "--no-open",
+        ],
+    );
+    assert_eq!(out_junc.status.code(), Some(1));
+    let out_junc_cwd = run_pairtern_no_thread(&junc_path, &["monitor", "--no-open"]);
+    assert_eq!(out_junc_cwd.status.code(), Some(1));
+    let _ = fs::remove_dir(&junc_path);
 }

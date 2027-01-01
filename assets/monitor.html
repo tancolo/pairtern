@@ -1,0 +1,1990 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PairTern 本地只读看板</title>
+<style>
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --surface-subtle: #f8fafc;
+  --border: #dde3ec;
+  --border-strong: #c5cfde;
+  --text: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --accent: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-border: #bfdbfe;
+  --ok: #15803d;
+  --ok-soft: #f0fdf4;
+  --ok-border: #bbf7d0;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --warn-border: #fde68a;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+  --neutral-soft: #f1f5f9;
+  --neutral-border: #cbd5e1;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
+  --radius: 10px;
+  --radius-sm: 6px;
+  --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.app-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Top Bar */
+.topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  padding: 12px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.topbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 16px;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.actor-pair-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: #1e3a8a;
+  font-size: 12.5px;
+  font-weight: 600;
+  max-width: 100%;
+}
+
+.topbar-middle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.root-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.root-path-text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.store-select {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  max-width: 320px;
+}
+
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.readonly-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--neutral-soft);
+  border: 1px solid var(--neutral-border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.refresh-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.refresh-status.live {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.refresh-status.paused {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.refresh-status.disconnected {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 5px 11px;
+  font-size: 12.5px;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn:hover {
+  background: var(--surface-subtle);
+  border-color: var(--accent);
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.btn-primary:hover {
+  background: #1e40af;
+}
+
+.btn-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Global Banners */
+.banners {
+  padding: 10px 20px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.banner {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.banner-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: #7f1d1d;
+}
+
+.banner-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: #78350f;
+}
+
+.banner-info {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: #1e3a8a;
+}
+
+.stale-overlay-dim {
+  opacity: 0.72;
+}
+
+/* Store Picker / Empty Center Card */
+.center-panel {
+  max-width: 760px;
+  width: calc(100% - 40px);
+  margin: 28px auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  padding: 24px;
+}
+
+.center-title {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.center-desc {
+  margin: 0 0 16px;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+}
+
+.store-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.store-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.store-card-info {
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.store-card-label {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.store-card-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.store-card-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+/* Main Dashboard Workspace */
+.workspace {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px 20px 24px;
+  align-items: start;
+}
+
+/* Left Sidebar: Run Selector */
+.sidebar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 110px);
+}
+
+.sidebar-header {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sidebar-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-title {
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.sidebar-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.count-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.run-list {
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.run-item {
+  width: 100%;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 11px;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.run-item:hover {
+  background: var(--surface-subtle);
+  border-color: var(--border-strong);
+}
+
+.run-item.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.run-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.run-id-mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-item-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+/* Status Badges (Color + Text always paired) */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.badge-lg {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+
+.tone-running {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.tone-silent {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+.tone-warn {
+  background: #fff7ed;
+  border-color: #fdba74;
+  color: #9a3412;
+}
+
+.tone-ok {
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.tone-danger {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+.tone-neutral {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+/* Main Detail Panel */
+.detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 16px 18px;
+}
+
+.hero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.hero-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hero-run-id {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.hero-subline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.next-actor-box {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  text-align: right;
+  min-width: 170px;
+}
+
+.next-actor-caption {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.next-actor-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.status-note {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
+.callout-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+/* 4-Stage Stepper */
+.stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.step-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 11px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.step-box.step-done {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+
+.step-box.step-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.step-box.step-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.step-box.step-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.step-name {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.step-state {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.step-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+/* Metrics Row */
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.metric-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.metric-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.metric-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.metric-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+/* Two-column Split: Provisional vs Formal */
+.split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.event-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.event-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.event-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.event-summary {
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+}
+
+.kv-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.kv-key {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.kv-val {
+  color: var(--text);
+  font-weight: 600;
+  text-align: right;
+  word-break: break-word;
+}
+
+.mono-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mono-list-item {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.section-subhead {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.empty-hint {
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.footer {
+  padding: 10px 20px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* Responsive */
+@media (max-width: 1120px) {
+  .metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .split-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 820px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+  }
+  .sidebar {
+    max-height: 300px;
+  }
+  .stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .topbar {
+    padding: 10px 12px;
+  }
+  .banners {
+    padding: 10px 12px 0;
+  }
+}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark">PT</span>
+        <span>PairTern 本地看板</span>
+      </div>
+      <div id="actorPairPill" class="actor-pair-pill">主控与执行端：待观测</div>
+    </div>
+
+    <div class="topbar-middle">
+      <div class="root-badge">
+        <span id="bindingModeLabel">存储根</span>
+        <span id="activeRootPath" class="root-path-text">加载中...</span>
+      </div>
+      <select id="storeSelector" class="store-select hidden" aria-label="选择已知存储根"></select>
+    </div>
+
+    <div class="topbar-right">
+      <span class="readonly-tag">纯本地只读 · 零 AI 轮询</span>
+      <span id="refreshStatus" class="refresh-status">
+        <span class="status-dot"></span>
+        <span id="refreshStatusText">初始化中</span>
+      </span>
+      <button id="refreshNowBtn" type="button" class="btn">立即刷新</button>
+    </div>
+  </header>
+
+  <section id="banners" class="banners hidden" aria-live="polite"></section>
+
+  <main id="storePickerView" class="center-panel hidden"></main>
+
+  <main id="workspaceView" class="workspace hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-title-row">
+          <span class="sidebar-title">任务选择器（最近 50 条）</span>
+          <button id="followLatestBtn" type="button" class="btn btn-active">跟随最新：开</button>
+        </div>
+        <div id="sidebarCounts" class="sidebar-counts"></div>
+      </div>
+      <div id="runList" class="run-list"></div>
+    </aside>
+
+    <section id="detailCol" class="detail-col"></section>
+  </main>
+
+  <footer class="footer">
+    PairTern Local Monitor · 纯本地环回只读视图 · 零 AI 轮询 · 零外部请求 · 关闭本窗口不影响后台任务完成交付与通知
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var VISIBLE_POLL_MS = 2500;
+  var HIDDEN_KEEPALIVE_MS = 20000;
+
+  var state = {
+    selectedStoreToken: null,
+    selectedRunId: null,
+    followLatest: true,
+    lastResponse: null,
+    lastSuccessAt: null,
+    disconnected: false,
+    disconnectReason: "",
+    selectionNotice: "",
+    awaitingManualSelection: false,
+    recoveryInProgress: false,
+    requestSeq: 0,
+    activeRequestSeq: 0,
+    abortController: null,
+    pollTimer: null,
+    keepaliveTimer: null
+  };
+
+  var STATUS_META = {
+    running: { label: "运行中", tone: "tone-running" },
+    running_silent: { label: "运行中（静默≥90秒，非失败）", tone: "tone-silent" },
+    interrupted: { label: "疑似中断（先查原会话，勿重派）", tone: "tone-danger" },
+    created_unknown: { label: "已建档（实时状态未知）", tone: "tone-neutral" },
+    awaiting_review: { label: "待原会话认领与独立复核", tone: "tone-warn" },
+    awaiting_explanation: { label: "待原会话认领与失败说明", tone: "tone-warn" },
+    review_claimed: { label: "原会话已认领，独立复核中", tone: "tone-running" },
+    explanation_claimed: { label: "原会话已认领，失败说明中", tone: "tone-running" },
+    ack_pending: { label: "待补确认 ACK（仅确认，不重审）", tone: "tone-warn" },
+    completed_accepted: { label: "已结束 · 已接受（未自动合并）", tone: "tone-ok" },
+    completed_rejected: { label: "已结束 · 已拒绝（未整合）", tone: "tone-neutral" },
+    completed_failure_explained: { label: "已结束 · 失败已说明", tone: "tone-neutral" },
+    inconsistent: { label: "记录不一致（需人工核查）", tone: "tone-danger" }
+  };
+
+  var STAGE_LABELS = {
+    starting: "建档启动中",
+    executing: "执行端运行中",
+    verifying_worktree: "本地主机校验工作树中",
+    recording_delivery: "记录正式交付中",
+    notifying: "发送原会话通知中",
+    finished_success: "派发已完成（成功交付）",
+    finished_failure: "派发已完成（失败交付）"
+  };
+
+  var LIVENESS_LABELS = {
+    lock_held: "调度端持锁中",
+    stale_lock: "残留解锁（疑似中断）",
+    not_observed: "未观测到锁",
+    unknown: "锁状态未知"
+  };
+
+  var EVENT_KIND_LABELS = {
+    stage_changed: "阶段切换",
+    session_started: "会话启动",
+    file_read: "读取文件",
+    file_edit: "修改文件",
+    command: "执行命令",
+    agent: "代理活动",
+    heartbeat: "活动心跳",
+    error_signal: "错误信号"
+  };
+
+  var NOTIF_LABELS = {
+    accepted: { label: "通知已受理（非验收）", tone: "tone-ok" },
+    rejected: { label: "通知被拒绝", tone: "tone-danger" },
+    uncertain: { label: "通知结果不确定", tone: "tone-warn" },
+    missing_unknown: { label: "通知回执缺失/未知", tone: "tone-neutral" },
+    conflict: { label: "通知回执或绑定冲突", tone: "tone-danger" }
+  };
+
+  var DECISION_LABELS = {
+    accepted: "已接受（不代表已自动合并或提交）",
+    rejected: "已拒绝（未接受、未整合）",
+    failure_explained: "失败已说明（无已接受交付）"
+  };
+
+  var MODE_LABELS = {
+    worktree: "工作树",
+    develop: "提案开发",
+    bundle: "打包提案",
+    simulation: "离线模拟",
+    unknown: "未知模式"
+  };
+
+  var SOURCE_LABELS = {
+    monitored: "实时侧车观测",
+    simulation: "离线模拟",
+    formal_only: "仅 L0 正式记录"
+  };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = cleanText(String(text));
+    }
+    return node;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function cleanText(raw) {
+    return raw.replace(/[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, " ");
+  }
+
+  function formatActor(actor) {
+    if (!actor || !actor.label) {
+      return "未知";
+    }
+    if (actor.model) {
+      return actor.label + " (" + actor.model + ")";
+    }
+    return actor.label;
+  }
+
+  function formatNextActor(run) {
+    var na = run.next_actor;
+    if (na === "executor") {
+      return run.executor && run.executor.label ? "执行端 · " + run.executor.label : "执行端";
+    }
+    if (na === "orchestrator") {
+      return run.orchestrator && run.orchestrator.label ? "编排端 · " + run.orchestrator.label : "编排端（原会话）";
+    }
+    if (na === "host") {
+      return "本地主机校验";
+    }
+    if (na === "human") {
+      return "人工核查";
+    }
+    if (na === "none") {
+      return "无（已结束）";
+    }
+    return "未知";
+  }
+
+  function formatDurationSecs(secs) {
+    if (typeof secs !== "number" || !isFinite(secs) || secs < 0) {
+      return "—";
+    }
+    var s = Math.floor(secs);
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var rem = s % 60;
+    if (h > 0) {
+      return h + "时" + m + "分" + rem + "秒";
+    }
+    if (m > 0) {
+      return m + "分" + rem + "秒";
+    }
+    return rem + "秒";
+  }
+
+  function computeElapsedSecs(run, generatedAt) {
+    if (!run.created_at) {
+      return null;
+    }
+    var startMs = Date.parse(run.created_at);
+    if (!isFinite(startMs)) {
+      return null;
+    }
+    var endIso = run.acknowledged_at || run.resolved_at || generatedAt;
+    var endMs = endIso ? Date.parse(endIso) : NaN;
+    if (!isFinite(endMs)) {
+      return null;
+    }
+    return Math.max(0, Math.floor((endMs - startMs) / 1000));
+  }
+
+  function computeFourStages(run) {
+    var ds = run.display_status;
+    var s1 = { name: "1. 建档", state: "已完成", cls: "step-done", time: run.created_at || "—" };
+    var s2 = { name: "2. 执行", state: "待开始", cls: "", time: run.delivered_at || "—" };
+    var s3 = { name: "3. 复核", state: "待开始", cls: "", time: run.resolved_at || run.claimed_at || "—" };
+    var s4 = { name: "4. 结束", state: "待开始", cls: "", time: run.acknowledged_at || "—" };
+
+    if (ds === "inconsistent") {
+      s1.state = "需人工核查";
+      s1.cls = "step-danger";
+      s2.state = "记录不一致";
+      s2.cls = "step-danger";
+      s3.state = "停止自动推进";
+      s3.cls = "step-danger";
+      s4.state = "未结束";
+      s4.cls = "step-danger";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "running" || ds === "running_silent") {
+      var stLabel = run.stage && STAGE_LABELS[run.stage] ? STAGE_LABELS[run.stage] : "进行中";
+      s2.state = ds === "running_silent" ? stLabel + "（静默≥90秒）" : stLabel;
+      s2.cls = ds === "running_silent" ? "step-warn" : "step-active";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "interrupted") {
+      s2.state = "疑似中断（勿重派）";
+      s2.cls = "step-danger";
+      s3.state = "先查原会话现场";
+      s3.cls = "step-warn";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "created_unknown") {
+      s2.state = "实时状态未知";
+      s2.cls = "step-warn";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "awaiting_review" || ds === "awaiting_explanation") {
+      s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
+      s2.cls = "step-done";
+      s3.state = ds === "awaiting_review" ? "待原会话认领复核" : "待原会话认领说明";
+      s3.cls = "step-warn";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "review_claimed" || ds === "explanation_claimed") {
+      s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
+      s2.cls = "step-done";
+      s3.state = ds === "review_claimed" ? "原会话独立复核中" : "原会话失败说明中";
+      s3.cls = "step-active";
+      return [s1, s2, s3, s4];
+    }
+
+    if (ds === "ack_pending") {
+      s2.state = "已交付";
+      s2.cls = "step-done";
+      s3.state = "已裁决（待补 ACK）";
+      s3.cls = "step-done";
+      s4.state = "待确认 ACK（不重审）";
+      s4.cls = "step-warn";
+      return [s1, s2, s3, s4];
+    }
+
+    s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
+    s2.cls = "step-done";
+    s3.state = "已完成裁决";
+    s3.cls = "step-done";
+    s4.state = "已结束（未自动整合）";
+    s4.cls = "step-done";
+    return [s1, s2, s3, s4];
+  }
+
+  function setRefreshBadge(mode, text) {
+    var badge = document.getElementById("refreshStatus");
+    var label = document.getElementById("refreshStatusText");
+    badge.className = "refresh-status " + mode;
+    label.textContent = text;
+  }
+
+  function buildSnapshotUrl(keepalive, storeToken) {
+    if (keepalive) {
+      return "/api/snapshot?keepalive=1";
+    }
+    if (storeToken) {
+      return "/api/snapshot?store=" + encodeURIComponent(storeToken);
+    }
+    return "/api/snapshot";
+  }
+
+  function clearWorkspaceDom() {
+    clearNode(document.getElementById("sidebarCounts"));
+    clearNode(document.getElementById("runList"));
+    clearNode(document.getElementById("detailCol"));
+    document.getElementById("workspaceView").classList.add("hidden");
+  }
+
+  function abortPendingRequest() {
+    if (state.abortController) {
+      try {
+        state.abortController.abort();
+      } catch (_err) {}
+      state.abortController = null;
+    }
+  }
+
+  function markDisconnected(reason) {
+    state.disconnected = true;
+    state.disconnectReason = reason;
+    setRefreshBadge("disconnected", "服务已退出 · 非实时");
+    renderAll();
+  }
+
+  function isManualSelectionPending(data) {
+    return Boolean(state.awaitingManualSelection && data && data.store_binding_mode !== "explicit");
+  }
+
+  function handleStoreSelectionInvalidated() {
+    abortPendingRequest();
+    state.selectedStoreToken = null;
+    state.selectedRunId = null;
+    state.followLatest = true;
+    state.lastResponse = null;
+    state.disconnected = false;
+    state.disconnectReason = "";
+    state.awaitingManualSelection = true;
+    state.selectionNotice = "当前所选存储根已从已知列表移除、失效或清单已变化，已清空旧任务与详情，并回到安全选择状态。";
+    setRefreshBadge("paused", "所选存储根已失效 · 已重置");
+    clearWorkspaceDom();
+    renderAll();
+    if (!state.recoveryInProgress) {
+      state.recoveryInProgress = true;
+      fetchSnapshot(true, true);
+    }
+  }
+
+  function fetchSnapshot(manual, isRecovery) {
+    if (state.activeRequestSeq !== 0 && !manual && !isRecovery) {
+      return;
+    }
+    var requestedToken = isRecovery ? null : state.selectedStoreToken;
+    var seq = ++state.requestSeq;
+    abortPendingRequest();
+    state.activeRequestSeq = seq;
+
+    var fetchOpts = { cache: "no-store", credentials: "same-origin" };
+    if (typeof AbortController === "function") {
+      state.abortController = new AbortController();
+      fetchOpts.signal = state.abortController.signal;
+    }
+
+    var url = buildSnapshotUrl(false, requestedToken);
+    fetch(url, fetchOpts)
+      .then(function (res) {
+        if (seq !== state.requestSeq) {
+          return null;
+        }
+        if (!res.ok) {
+          return res.json().catch(function () { return null; }).then(function (errBody) {
+            if (seq !== state.requestSeq) {
+              return null;
+            }
+            state.activeRequestSeq = 0;
+            state.abortController = null;
+            var errCode = errBody && typeof errBody.error === "string" ? errBody.error : "";
+            var isSelectionInvalid = requestedToken !== null &&
+              (errCode === "store_selection_invalid" || res.status === 403 || res.status === 404);
+            if (isSelectionInvalid) {
+              handleStoreSelectionInvalidated();
+              return null;
+            }
+            state.recoveryInProgress = false;
+            markDisconnected("本地看板请求被拒绝或服务异常（HTTP " + res.status + "）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。");
+            return null;
+          });
+        }
+        return res.json().then(function (data) {
+          if (seq !== state.requestSeq) {
+            return null;
+          }
+          state.activeRequestSeq = 0;
+          state.abortController = null;
+          if (!data || typeof data !== "object") {
+            if (requestedToken !== null) {
+              handleStoreSelectionInvalidated();
+              return null;
+            }
+            throw new Error("invalid_snapshot_payload");
+          }
+          if (requestedToken !== null && (data.selection_required || !data.active_store || data.active_store.token !== requestedToken)) {
+            handleStoreSelectionInvalidated();
+            return null;
+          }
+          var holdForManualSelection = isManualSelectionPending(data);
+          state.recoveryInProgress = false;
+          state.disconnected = false;
+          state.disconnectReason = "";
+          state.lastResponse = data;
+          state.lastSuccessAt = data.server_time || new Date().toISOString();
+          if (holdForManualSelection || data.selection_required || !data.active_store || !data.active_store.token) {
+            state.selectedStoreToken = null;
+            state.selectedRunId = null;
+          } else {
+            state.selectedStoreToken = data.active_store.token;
+          }
+          setRefreshBadge("live", "实时刷新（2.5秒）");
+          renderAll();
+          return null;
+        });
+      })
+      .catch(function () {
+        if (seq !== state.requestSeq) {
+          return;
+        }
+        state.activeRequestSeq = 0;
+        state.abortController = null;
+        state.recoveryInProgress = false;
+        markDisconnected("本地看板服务已停止或连接中断（可能因页面长时间后台冻结或空闲满 60 秒自动退出）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。");
+      });
+  }
+
+  function sendKeepalive() {
+    fetch(buildSnapshotUrl(true, null), { cache: "no-store", credentials: "same-origin" })
+      .then(function (res) {
+        if (!res.ok) {
+          throw new Error("HTTP " + res.status);
+        }
+        state.disconnected = false;
+        setRefreshBadge("paused", "隐藏保活中（暂停全量扫描）");
+      })
+      .catch(function () {
+        state.disconnected = true;
+        state.disconnectReason = "页面在后台期间本地看板服务已退出或连接断开，请重新双击入口打开以查看实时状态。";
+        setRefreshBadge("disconnected", "服务已退出 · 请重开");
+        renderAll();
+      });
+  }
+
+  function stopTimers() {
+    if (state.pollTimer !== null) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    if (state.keepaliveTimer !== null) {
+      clearInterval(state.keepaliveTimer);
+      state.keepaliveTimer = null;
+    }
+  }
+
+  function syncTimersForVisibility() {
+    stopTimers();
+    if (document.hidden) {
+      setRefreshBadge("paused", "页面隐藏 · 低频轻量保活");
+      state.keepaliveTimer = setInterval(sendKeepalive, HIDDEN_KEEPALIVE_MS);
+    } else {
+      fetchSnapshot(true, false);
+      state.pollTimer = setInterval(function () {
+        fetchSnapshot(false, false);
+      }, VISIBLE_POLL_MS);
+    }
+  }
+
+  function selectKnownStore(token) {
+    state.selectionNotice = "";
+    state.awaitingManualSelection = false;
+    state.recoveryInProgress = false;
+    state.selectedStoreToken = token || null;
+    state.selectedRunId = null;
+    state.followLatest = true;
+    state.lastResponse = null;
+    clearWorkspaceDom();
+    fetchSnapshot(true, false);
+  }
+
+  function renderTopBar(data, focusedRun) {
+    var pendingManual = isManualSelectionPending(data);
+    var actorPill = document.getElementById("actorPairPill");
+    if (focusedRun && (focusedRun.orchestrator || focusedRun.executor)) {
+      actorPill.textContent = "主控 " + formatActor(focusedRun.orchestrator) + " × 执行 " + formatActor(focusedRun.executor);
+    } else if (data && (data.selection_required || pendingManual)) {
+      actorPill.textContent = "主控与执行端：请选择存储根";
+    } else {
+      actorPill.textContent = "主控与执行端：待观测（厂商中性）";
+    }
+
+    var bindLabel = document.getElementById("bindingModeLabel");
+    var pathSpan = document.getElementById("activeRootPath");
+    var selector = document.getElementById("storeSelector");
+
+    if (!data) {
+      bindLabel.textContent = state.selectionNotice ? "未选择存储根" : "存储根";
+      pathSpan.textContent = state.selectionNotice ? "已清空失效选择，正在刷新..." : "连接中...";
+      selector.classList.add("hidden");
+      return;
+    }
+
+    if (pendingManual) {
+      bindLabel.textContent = "未选择存储根";
+      pathSpan.textContent = "请重新选择要查看的存储根";
+      selector.classList.add("hidden");
+      return;
+    }
+
+    if (data.store_binding_mode === "explicit") {
+      bindLabel.textContent = "显式绑定根";
+      pathSpan.textContent = data.active_store ? data.active_store.path_display : "已绑定";
+      selector.classList.add("hidden");
+      return;
+    }
+
+    bindLabel.textContent = data.active_store ? "当前存储根" : "未选择存储根";
+    pathSpan.textContent = data.active_store ? data.active_store.path_display : "当前目录无 .pairtern 存储";
+
+    var stores = Array.isArray(data.known_stores) ? data.known_stores : [];
+    if (stores.length > 0 && !data.selection_required) {
+      clearNode(selector);
+      var placeholder = el("option", "", "切换已知存储根...");
+      placeholder.value = "";
+      selector.appendChild(placeholder);
+      stores.forEach(function (st) {
+        var opt = el("option", "", st.label + " — " + st.path_display);
+        opt.value = st.token;
+        if (data.active_store && data.active_store.token === st.token) {
+          opt.selected = true;
+        }
+        selector.appendChild(opt);
+      });
+      selector.classList.remove("hidden");
+    } else {
+      selector.classList.add("hidden");
+    }
+  }
+
+  function renderBanners(data) {
+    var container = document.getElementById("banners");
+    clearNode(container);
+    var count = 0;
+
+    if (state.selectionNotice) {
+      var selNotice = el("div", "banner banner-warn");
+      selNotice.appendChild(el("strong", "", "存储根选择已失效"));
+      selNotice.appendChild(el("span", "", state.selectionNotice));
+      container.appendChild(selNotice);
+      count++;
+    }
+
+    if (state.disconnected) {
+      var disc = el("div", "banner banner-danger");
+      disc.appendChild(el("strong", "", "连接已断开（旧数据非实时）"));
+      disc.appendChild(el("span", "", state.disconnectReason));
+      container.appendChild(disc);
+      count++;
+    }
+
+    if (data && data.known_stores_degraded) {
+      var deg = el("div", "banner banner-warn");
+      deg.appendChild(el("span", "", "提示：known_stores.json 中存在无效或损坏条目，已按只读安全策略跳过并降级。"));
+      container.appendChild(deg);
+      count++;
+    }
+
+    if (data && data.snapshot && !isManualSelectionPending(data)) {
+      var snap = data.snapshot;
+      if (snap.has_inconsistent) {
+        var inc = el("div", "banner banner-danger");
+        inc.appendChild(el("strong", "", "检测到正式协议记录不一致"));
+        inc.appendChild(el("span", "", "请人工核查 .pairtern/runs 下的正式记录；本看板严格只读，不提供自动修复或清锁。"));
+        container.appendChild(inc);
+        count++;
+      }
+      if (snap.truncated) {
+        var trunc = el("div", "banner banner-info");
+        trunc.appendChild(el("span", "", "任务数量较多：共 " + snap.total_runs + " 条，已优先展示最近 " + snap.runs.length + " 条（含活跃待办，省略 " + snap.omitted_runs + " 条历史记录）。"));
+        container.appendChild(trunc);
+        count++;
+      }
+      if (snap.last_preflight_error) {
+        var pe = snap.last_preflight_error;
+        var peText = "近期预检失败提示 [" + pe.at + "] 模式=" + pe.mode + " 诊断码=" + pe.diagnostic_code + (pe.label ? " 标签=" + pe.label : "");
+        var peBox = el("div", "banner banner-warn");
+        peBox.appendChild(el("span", "", peText));
+        container.appendChild(peBox);
+        count++;
+      }
+    }
+
+    if (count > 0) {
+      container.classList.remove("hidden");
+    } else {
+      container.classList.add("hidden");
+    }
+  }
+
+  function renderStorePicker(data) {
+    var picker = document.getElementById("storePickerView");
+    clearNode(picker);
+    picker.classList.remove("hidden");
+    document.getElementById("workspaceView").classList.add("hidden");
+
+    var pendingManual = isManualSelectionPending(data);
+    var stores = Array.isArray(data.known_stores) ? data.known_stores.slice() : [];
+    if (pendingManual && data.store_binding_mode === "cwd" && data.active_store && data.active_store.token) {
+      var hasCwdInKnown = stores.some(function (st) {
+        return st && st.token === data.active_store.token;
+      });
+      if (!hasCwdInKnown) {
+        stores.unshift({
+          token: data.active_store.token,
+          label: data.active_store.label,
+          path_display: data.active_store.path_display,
+          has_store_dir: true,
+          last_seen_at: "",
+          is_cwd_candidate: true
+        });
+      }
+    }
+
+    if (stores.length > 0) {
+      picker.appendChild(el("h2", "center-title", "请选择要查看的 PairTern 存储根"));
+      var pickerDesc = pendingManual
+        ? "此前选中的存储根已失效。为避免自动切换到其他存储根并展示无关任务，已清空旧视图；请明确选择下方存储根后再读取其任务记录。"
+        : "当前启动目录未检测到 .pairtern/ 存储。以下为近期由显式 --store-root 真实派发登记的本地存储根；为避免多根混选，看板仅在您明确选择后读取该根目录。";
+      picker.appendChild(el("p", "center-desc", pickerDesc));
+      var list = el("div", "store-list");
+      stores.forEach(function (st) {
+        var card = el("div", "store-card");
+        var info = el("div", "store-card-info");
+        info.appendChild(el("div", "store-card-label", st.label + (st.has_store_dir ? "" : "（尚未建档）")));
+        info.appendChild(el("div", "store-card-path", st.path_display));
+        var metaText = st.is_cwd_candidate
+          ? "来源：当前启动目录（自动检测到 .pairtern/，需主动选择后读取）"
+          : "最近登记时间：" + st.last_seen_at;
+        info.appendChild(el("div", "store-card-meta", metaText));
+        card.appendChild(info);
+
+        var btn = el("button", "btn btn-primary", "查看此存储根");
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          selectKnownStore(st.token);
+        });
+        card.appendChild(btn);
+        list.appendChild(card);
+      });
+      picker.appendChild(list);
+    } else {
+      picker.appendChild(el("h2", "center-title", "暂无可观测的 PairTern 存储"));
+      picker.appendChild(el("p", "center-desc", "当前目录没有 .pairtern/ 存储，且暂未发现已登记的显式存储根。当您通过 --store-root 发起新的真实任务（develop / bundle / worktree）并在正式建档后，本页面刷新即可发现并供您选择；您也可以直接使用 --store-root <目录> monitor 启动看板。"));
+      var refreshBtn = el("button", "btn btn-primary", "立即刷新列表");
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", function () {
+        fetchSnapshot(true, false);
+      });
+      picker.appendChild(refreshBtn);
+    }
+  }
+
+  function resolveFocusedRun(runs) {
+    if (!runs || runs.length === 0) {
+      state.selectedRunId = null;
+      return null;
+    }
+    if (state.followLatest) {
+      state.selectedRunId = runs[0].run_id;
+      return runs[0];
+    }
+    for (var i = 0; i < runs.length; i++) {
+      if (runs[i].run_id === state.selectedRunId) {
+        return runs[i];
+      }
+    }
+    state.selectedRunId = runs[0].run_id;
+    return runs[0];
+  }
+
+  function renderRunList(snap, focusedRun) {
+    var followBtn = document.getElementById("followLatestBtn");
+    followBtn.textContent = state.followLatest ? "跟随最新：开" : "跟随最新：关";
+    followBtn.className = state.followLatest ? "btn btn-active" : "btn";
+
+    var counts = document.getElementById("sidebarCounts");
+    clearNode(counts);
+    counts.appendChild(el("span", "count-chip", "待办 " + snap.pending_runs));
+    counts.appendChild(el("span", "count-chip", "已完成 " + snap.completed_runs));
+    counts.appendChild(el("span", "count-chip", "总计 " + snap.total_runs));
+
+    var list = document.getElementById("runList");
+    clearNode(list);
+
+    if (!snap.runs || snap.runs.length === 0) {
+      list.appendChild(el("div", "empty-hint", snap.store_exists ? "当前存储根暂无任务记录（严格零写入）。" : "存储目录尚未创建（严格零写入）。"));
+      return;
+    }
+
+    snap.runs.forEach(function (run) {
+      var item = el("button", "run-item" + (focusedRun && focusedRun.run_id === run.run_id ? " selected" : ""));
+      item.type = "button";
+      item.addEventListener("click", function () {
+        state.selectedRunId = run.run_id;
+        state.followLatest = false;
+        renderAll();
+      });
+
+      var top = el("div", "run-item-top");
+      top.appendChild(el("span", "run-id-mono", run.run_id));
+      var sm = STATUS_META[run.display_status] || { label: run.display_status, tone: "tone-neutral" };
+      top.appendChild(el("span", "badge " + sm.tone, sm.label));
+      item.appendChild(top);
+
+      var meta = el("div", "run-item-meta");
+      meta.appendChild(el("span", "", "模式：" + (MODE_LABELS[run.mode] || run.mode)));
+      if (run.orchestrator || run.executor) {
+        meta.appendChild(el("span", "", formatActor(run.orchestrator) + " → " + formatActor(run.executor)));
+      }
+      if (run.created_at) {
+        meta.appendChild(el("span", "", run.created_at));
+      }
+      if (run.sidecar_degraded) {
+        meta.appendChild(el("span", "", "⚠ 侧车降级"));
+      }
+      if (run.issue_count > 0) {
+        meta.appendChild(el("span", "", "⚠ 异常 " + run.issue_count));
+      }
+      item.appendChild(meta);
+      list.appendChild(item);
+    });
+  }
+
+  function appendKv(parent, key, val) {
+    var row = el("div", "kv-row");
+    row.appendChild(el("span", "kv-key", key));
+    row.appendChild(el("span", "kv-val", val));
+    parent.appendChild(row);
+  }
+
+  function renderRunDetail(snap, run) {
+    var detail = document.getElementById("detailCol");
+    clearNode(detail);
+
+    if (!run) {
+      var emptyCard = el("div", "card");
+      emptyCard.appendChild(el("h2", "center-title", snap.store_exists ? "当前存储根暂无任务记录" : "存储目录尚未创建"));
+      emptyCard.appendChild(el("p", "center-desc", "本看板处于严格只读模式，不会创建 .pairtern 目录或写入任何文件。当有任务建档后，界面会自动刷新显示。"));
+      detail.appendChild(emptyCard);
+      return;
+    }
+
+    var sm = STATUS_META[run.display_status] || { label: run.display_status, tone: "tone-neutral" };
+
+    // 1. Hero Status Card
+    var hero = el("div", "card");
+    var heroTop = el("div", "hero-top");
+
+    var titleGroup = el("div", "hero-title-group");
+    var idRow = el("div", "hero-run-id", run.run_id);
+    titleGroup.appendChild(idRow);
+
+    var subline = el("div", "hero-subline");
+    subline.appendChild(el("span", "badge badge-lg " + sm.tone, sm.label));
+    subline.appendChild(el("span", "", "L0 正式态：" + run.formal_state));
+    subline.appendChild(el("span", "", "模式：" + (MODE_LABELS[run.mode] || run.mode)));
+    subline.appendChild(el("span", "", "来源：" + (SOURCE_LABELS[run.source] || run.source)));
+    titleGroup.appendChild(subline);
+    heroTop.appendChild(titleGroup);
+
+    var nextBox = el("div", "next-actor-box");
+    nextBox.appendChild(el("div", "next-actor-caption", "下一步责任方"));
+    nextBox.appendChild(el("div", "next-actor-value", formatNextActor(run)));
+    heroTop.appendChild(nextBox);
+    hero.appendChild(heroTop);
+
+    // Contextual callouts
+    var callouts = el("div", "callout-stack");
+    var calloutCount = 0;
+
+    if (run.display_status === "running_silent") {
+      var cSilent = el("div", "banner banner-warn");
+      cSilent.appendChild(el("span", "", "长静默提示：已静默 " + formatDurationSecs(run.silent_secs) + "（≥90 秒不代表失败）。持锁仅确认调度端存活，本看板不伪造进度百分比。"));
+      callouts.appendChild(cSilent);
+      calloutCount++;
+    }
+    if (run.display_status === "interrupted") {
+      var cInt = el("div", "banner banner-danger");
+      cInt.appendChild(el("span", "", "疑似中断：调度锁已释放但未观测到正式交付。请先回到原会话核查已有记录与现场，切勿自动重派！"));
+      callouts.appendChild(cInt);
+      calloutCount++;
+    }
+    if (run.verify_ack_only || run.display_status === "ack_pending") {
+      var cAck = el("div", "banner banner-warn");
+      cAck.appendChild(el("span", "", "待补确认 ACK：裁决结果已落盘，仅需核验并补录 ACK，请勿重新复核。"));
+      callouts.appendChild(cAck);
+      calloutCount++;
+    }
+    if (run.display_status === "completed_accepted" || run.display_status === "completed_rejected" || run.display_status === "completed_failure_explained") {
+      var cDone = el("div", "banner banner-info");
+      cDone.appendChild(el("span", "", "收口边界：裁决已处理与代码合并/提交分离；PairTern 不会自动合并、提交或切换分支。"));
+      callouts.appendChild(cDone);
+      calloutCount++;
+    }
+    if (run.sidecar_degraded) {
+      var cDeg = el("div", "banner banner-warn");
+      cDeg.appendChild(el("span", "", "侧车降级提示：该任务的实时观测侧车损坏或格式异常，主状态已严格以 L0 正式协议记录为准。"));
+      callouts.appendChild(cDeg);
+      calloutCount++;
+    }
+    if (calloutCount > 0) {
+      hero.appendChild(callouts);
+    }
+
+    if (run.status_note) {
+      hero.appendChild(el("p", "status-note", "状态说明：" + run.status_note));
+    }
+
+    // 4-Stage Stepper
+    var stepper = el("div", "stepper");
+    computeFourStages(run).forEach(function (st) {
+      var box = el("div", "step-box " + st.cls);
+      box.appendChild(el("div", "step-name", st.name));
+      box.appendChild(el("div", "step-state", st.state));
+      box.appendChild(el("div", "step-time", st.time));
+      stepper.appendChild(box);
+    });
+    hero.appendChild(stepper);
+    detail.appendChild(hero);
+
+    // 2. Key Metrics Strip
+    var metrics = el("div", "metrics-grid");
+
+    // Metric 1: Elapsed & Timeout Ceiling
+    var mTime = el("div", "metric-card");
+    mTime.appendChild(el("div", "metric-label", "已耗时 / 超时上限"));
+    var elapsed = computeElapsedSecs(run, snap.generated_at);
+    var elapsedText = elapsed !== null ? formatDurationSecs(elapsed) : "—";
+    var timeoutText = typeof run.timeout_secs === "number" ? formatDurationSecs(run.timeout_secs) : "未设定";
+    mTime.appendChild(el("div", "metric-value", elapsedText + " / " + timeoutText));
+    mTime.appendChild(el("div", "metric-sub", "不显示虚假进度百分比 · 更新于 " + snap.generated_at));
+    metrics.appendChild(mTime);
+
+    // Metric 2: Observed Steps & Liveness
+    var mSteps = el("div", "metric-card");
+    mSteps.appendChild(el("div", "metric-label", "观测步骤与存活锁"));
+    mSteps.appendChild(el("div", "metric-value", "已观测 " + run.observed_steps + " 步"));
+    var liveSub = (LIVENESS_LABELS[run.liveness] || run.liveness);
+    if (run.active_step) {
+      liveSub += " · 当前：" + run.active_step;
+    } else if (typeof run.silent_secs === "number") {
+      liveSub += " · 静默 " + formatDurationSecs(run.silent_secs);
+    }
+    mSteps.appendChild(el("div", "metric-sub", liveSub));
+    metrics.appendChild(mSteps);
+
+    // Metric 3: Workspace & Allowed Scope
+    var mWs = el("div", "metric-card");
+    mWs.appendChild(el("div", "metric-label", "工作区与授权范围"));
+    mWs.appendChild(el("div", "metric-value", run.workspace_label ? run.workspace_label : "无工作区（纯提案/模拟）"));
+    var scopeSub = typeof run.allowed_count === "number" ? "授权路径 " + run.allowed_count + " 项" : "无受限路径清单";
+    if (Array.isArray(run.allowed_preview) && run.allowed_preview.length > 0) {
+      scopeSub += "：" + run.allowed_preview.slice(0, 3).join(", ") + (run.allowed_count > 3 ? " 等" : "");
+    }
+    mWs.appendChild(el("div", "metric-sub", scopeSub));
+    metrics.appendChild(mWs);
+
+    // Metric 4: Notification Summary
+    var mNotif = el("div", "metric-card");
+    mNotif.appendChild(el("div", "metric-label", "原会话通知回执（非验收）"));
+    if (run.notification) {
+      var nm = NOTIF_LABELS[run.notification.status] || { label: run.notification.status, tone: "tone-neutral" };
+      var badgeWrap = el("div", "");
+      badgeWrap.appendChild(el("span", "badge " + nm.tone, nm.label));
+      mNotif.appendChild(badgeWrap);
+      var notifParts = ["绑定校验=" + (run.notification.binding_valid ? "通过" : "异常")];
+      if (run.notification.reason_code) {
+        notifParts.push("原因码=" + run.notification.reason_code);
+      }
+      if (run.notification.uncertain_reason) {
+        notifParts.push("不确定原因=" + run.notification.uncertain_reason);
+      }
+      if (run.notification.detail_code) {
+        notifParts.push("明细=" + run.notification.detail_code);
+      }
+      mNotif.appendChild(el("div", "metric-sub", notifParts.join(" · ")));
+    } else {
+      mNotif.appendChild(el("div", "metric-value", "尚无通知记录"));
+      mNotif.appendChild(el("div", "metric-sub", "交付完成后才生成通知意图与回执"));
+    }
+    metrics.appendChild(mNotif);
+
+    detail.appendChild(metrics);
+
+    // 3. Dual-Column Split: Provisional Events vs Formal Delivery/Resolution/ACK
+    var split = el("div", "split-grid");
+
+    // Left Column: Provisional Live Events (up to 15)
+    var leftCard = el("div", "card");
+    var leftHead = el("div", "panel-header");
+    leftHead.appendChild(el("h3", "panel-title", "暂定实时观测（最多 15 条）"));
+    leftHead.appendChild(el("span", "badge tone-neutral", "暂定观测 · 非正式事实"));
+    leftCard.appendChild(leftHead);
+
+    var provMeta = el("div", "sidebar-counts");
+    provMeta.appendChild(el("span", "count-chip", "阶段：" + (run.stage && STAGE_LABELS[run.stage] ? STAGE_LABELS[run.stage] : "未知")));
+    provMeta.appendChild(el("span", "count-chip", "历史截断 " + run.truncated_events));
+    provMeta.appendChild(el("span", "count-chip", "队列丢弃 " + run.dropped_events));
+    leftCard.appendChild(provMeta);
+
+    var eventsWrap = el("div", "event-list");
+    var events = Array.isArray(run.recent_events) ? run.recent_events.slice(-15) : [];
+    if (events.length === 0) {
+      eventsWrap.appendChild(el("div", "empty-hint", "暂无实时侧车事件（模拟任务、仅 L0 历史记录或尚未产生事件）。"));
+    } else {
+      events.slice().reverse().forEach(function (ev) {
+        var row = el("div", "event-row");
+        var rTop = el("div", "event-row-top");
+        var kLabel = EVENT_KIND_LABELS[ev.kind] || ev.kind;
+        var kTone = ev.kind === "error_signal" ? "tone-danger" : (ev.kind === "stage_changed" ? "tone-running" : "tone-neutral");
+        rTop.appendChild(el("span", "badge " + kTone, kLabel));
+        var extra = [];
+        if (ev.step_lifecycle === "active") {
+          extra.push("进行中");
+        } else if (ev.step_lifecycle === "done") {
+          extra.push("已完成");
+        }
+        if (typeof ev.exit_code === "number") {
+          extra.push("exit=" + ev.exit_code);
+        }
+        rTop.appendChild(el("span", "event-time", ev.at + (extra.length ? " · " + extra.join(" · ") : "")));
+        row.appendChild(rTop);
+        row.appendChild(el("div", "event-summary", ev.summary));
+        eventsWrap.appendChild(row);
+      });
+    }
+    leftCard.appendChild(eventsWrap);
+    split.appendChild(leftCard);
+
+    // Right Column: Formal L0 Delivery, Changed Preview, Resolution, ACK
+    var rightCard = el("div", "card");
+    var rightHead = el("div", "panel-header");
+    rightHead.appendChild(el("h3", "panel-title", "正式交付、变更预览、裁决与 ACK"));
+    rightHead.appendChild(el("span", "badge tone-ok", "L0 正式事实 · 唯一真源"));
+    rightCard.appendChild(rightHead);
+
+    var kv = el("div", "kv-list");
+    appendKv(kv, "L0 正式状态", run.formal_state);
+    appendKv(kv, "交付结果", run.delivery_outcome ? (run.delivery_outcome === "success" ? "成功交付 (success)" : "失败交付 (failure)") : "尚未交付");
+
+    if (run.delivery_summary) {
+      var ds = run.delivery_summary;
+      appendKv(kv, "交付产物哈希校验", ds.verified ? "已通过严格校验" : "未通过/不可信（请人工核查）");
+      if (typeof ds.changed_file_count === "number") {
+        appendKv(kv, "变更文件数", ds.changed_file_count + (ds.changed_files_truncated ? "（预览已截断）" : ""));
+      }
+      if (typeof ds.command_count === "number") {
+        appendKv(kv, "原生命令步骤统计", ds.command_count + " 次（仅原生观测，非最终验收）");
+      }
+      if (typeof ds.has_unknown_exit_code === "boolean") {
+        appendKv(kv, "存在未知退出码", ds.has_unknown_exit_code ? "是" : "否");
+      }
+      if (typeof ds.file_mutation_after_last_command === "boolean") {
+        appendKv(kv, "末次命令后有文件改动", ds.file_mutation_after_last_command ? "是" : "否");
+      }
+      if (ds.failure_stage) {
+        appendKv(kv, "失败阶段", ds.failure_stage);
+      }
+      if (ds.failure_code) {
+        appendKv(kv, "失败诊断码", ds.failure_code);
+      }
+    }
+
+    appendKv(kv, "独立复核裁决", run.resolution_decision ? (DECISION_LABELS[run.resolution_decision] || run.resolution_decision) : "待裁决");
+    if (run.resolution_note) {
+      appendKv(kv, "裁决边界说明", run.resolution_note);
+    }
+    appendKv(kv, "裁决时间", run.resolved_at || "—");
+    appendKv(kv, "ACK 确认时间", run.acknowledged_at || (run.verify_ack_only ? "待补确认（不重审）" : "—"));
+    appendKv(kv, "协议一致性异常数", String(run.issue_count));
+    rightCard.appendChild(kv);
+
+    if (run.delivery_summary && Array.isArray(run.delivery_summary.changed_files_preview) && run.delivery_summary.changed_files_preview.length > 0) {
+      rightCard.appendChild(el("div", "section-subhead", "变更文件预览（最多 16 条安全相对路径）"));
+      var ul = el("ul", "mono-list");
+      run.delivery_summary.changed_files_preview.forEach(function (p) {
+        ul.appendChild(el("li", "mono-list-item", p));
+      });
+      rightCard.appendChild(ul);
+    }
+
+    if (Array.isArray(run.allowed_preview) && run.allowed_preview.length > 0) {
+      rightCard.appendChild(el("div", "section-subhead", "授权范围预览（最多 8 条）"));
+      var aul = el("ul", "mono-list");
+      run.allowed_preview.forEach(function (p) {
+        aul.appendChild(el("li", "mono-list-item", p));
+      });
+      rightCard.appendChild(aul);
+    }
+
+    split.appendChild(rightCard);
+    detail.appendChild(split);
+  }
+
+  function renderAll() {
+    var data = state.lastResponse;
+    var workspace = document.getElementById("workspaceView");
+    var picker = document.getElementById("storePickerView");
+
+    renderBanners(data);
+
+    if (!data) {
+      renderTopBar(null, null);
+      workspace.classList.add("hidden");
+      picker.classList.add("hidden");
+      return;
+    }
+
+    if (state.disconnected) {
+      workspace.classList.add("stale-overlay-dim");
+      picker.classList.add("stale-overlay-dim");
+    } else {
+      workspace.classList.remove("stale-overlay-dim");
+      picker.classList.remove("stale-overlay-dim");
+    }
+
+    if (isManualSelectionPending(data) || data.selection_required || !data.snapshot) {
+      clearWorkspaceDom();
+      renderTopBar(data, null);
+      renderStorePicker(data);
+      return;
+    }
+
+    picker.classList.add("hidden");
+    workspace.classList.remove("hidden");
+
+    var snap = data.snapshot;
+    var focused = resolveFocusedRun(snap.runs);
+    renderTopBar(data, focused);
+    renderRunList(snap, focused);
+    renderRunDetail(snap, focused);
+  }
+
+  document.getElementById("refreshNowBtn").addEventListener("click", function () {
+    fetchSnapshot(true, false);
+  });
+
+  document.getElementById("followLatestBtn").addEventListener("click", function () {
+    state.followLatest = !state.followLatest;
+    if (state.followLatest && state.lastResponse && state.lastResponse.snapshot && state.lastResponse.snapshot.runs.length > 0) {
+      state.selectedRunId = state.lastResponse.snapshot.runs[0].run_id;
+    }
+    renderAll();
+  });
+
+  document.getElementById("storeSelector").addEventListener("change", function (ev) {
+    var token = ev.target.value;
+    if (token) {
+      selectKnownStore(token);
+    }
+  });
+
+  document.addEventListener("visibilitychange", syncTimersForVisibility);
+  syncTimersForVisibility();
+})();
+</script>
+</body>
+</html>

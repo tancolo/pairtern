@@ -7,7 +7,10 @@ pub mod git_worktree;
 pub mod handoff;
 pub mod host;
 pub mod monitor;
+pub mod monitor_launch;
 pub mod monitor_storage;
+pub mod monitor_stores;
+pub mod monitor_web;
 #[cfg(windows)]
 pub mod native;
 pub mod notification;

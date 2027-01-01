@@ -66,12 +66,14 @@ pub mod worktree;
 pub use live::{
     ContextMode, DEFAULT_VERIFIED_AGY_VERSION, LIVE_MAX_LINE_BYTES, LIVE_READ_CHUNK_BYTES, MODEL,
     STDERR_BYTE_LIMIT, STDOUT_BYTE_LIMIT, capture_agy, check_context_for_mode, develop,
-    develop_bundle, doctor, drain_stream_incremental, execute_proposal_monitored_with_deps,
-    execute_proposal_monitored_with_hooks, inspect_profile_candidates, parse_agy_live_event,
-    preflight_cli_args, print_profile, proposal_invocation_args, proposal_settings_json,
-    validate_profile_json, worktree_invocation_args, worktree_settings_json,
+    develop_bundle, develop_bundle_with_store_registration, develop_with_store_registration,
+    doctor, drain_stream_incremental, execute_proposal_monitored_with_deps,
+    execute_proposal_monitored_with_hooks, execute_proposal_monitored_with_on_run_created,
+    inspect_profile_candidates, parse_agy_live_event, preflight_cli_args, print_profile,
+    proposal_invocation_args, proposal_settings_json, validate_profile_json,
+    worktree_invocation_args, worktree_settings_json,
 };
-pub use worktree::run_worktree;
+pub use worktree::{run_worktree, run_worktree_with_store_registration};
 struct NativeTransport<'a>(TrustedLaunchPolicy<'a>);
 
 impl NativeTransport<'_> {

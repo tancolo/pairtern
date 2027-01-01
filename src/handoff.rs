@@ -491,9 +491,12 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
         }
         crate::development::Job::MonitoredLive {
             prompt,
-            monitor,
+            mut monitor,
             worker,
         } => {
+            if let Some(on_created) = monitor.on_run_created.take() {
+                on_created(base_path);
+            }
             monitor_session = start_monitor_session_nonblocking(base_path, &run, monitor);
             if let Some(session) = monitor_session.as_ref() {
                 session.advance_stage(MonitorStage::Executing);
@@ -504,9 +507,12 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
         }
         crate::development::Job::MonitoredLiveDetailed {
             prompt,
-            monitor,
+            mut monitor,
             worker,
         } => {
+            if let Some(on_created) = monitor.on_run_created.take() {
+                on_created(base_path);
+            }
             monitor_session = start_monitor_session_nonblocking(base_path, &run, monitor);
             if let Some(session) = monitor_session.as_ref() {
                 session.advance_stage(MonitorStage::Executing);

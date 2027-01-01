@@ -1129,6 +1129,7 @@ where
         worker_prompt,
         model,
         None,
+        None,
         move |cwd, prompt, timeout, _live_sink| {
             capture(cwd, prompt, timeout)
                 .map(|ndjson| (ndjson, 0u64))
@@ -1851,6 +1852,7 @@ fn execute_worktree_bound_inner<C, S>(
     worker_prompt: &str,
     model: &str,
     git_runner: Option<&dyn GitCommandRunner>,
+    on_run_created: Option<development::OnRunCreatedHook>,
     capture: C,
     send: S,
 ) -> Result<HandoffStartReport, &'static str>
@@ -1877,6 +1879,7 @@ where
         line_parser: Some(live::parse_agy_live_event),
         session_config: None,
         session_hooks: None,
+        on_run_created,
     };
 
     let job = Job::MonitoredLiveDetailed {
@@ -1934,6 +1937,49 @@ where
     )
 }
 
+/// Offline helper that validates the linked worktree via filesystem snapshot, binds the canonical
+/// task prompt, and executes one bounded worktree handoff using injected capture, transport,
+/// and an optional post-`create_run` callback invoked before the worker begins.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_worktree_with_deps_and_on_run_created<C, S, R>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: RunId,
+    req: &WorktreeRequest,
+    model: &str,
+    on_run_created: Option<R>,
+    capture: C,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    C: FnOnce(&Path, &str, u64) -> Result<String, &'static str>,
+    S: FnOnce(VerifiedQueueRequest) -> TransportObservation,
+    R: FnOnce(&Path) + Send + 'static,
+{
+    let verified = verify_linked_worktree(base, Path::new(&req.worktree))?;
+    verify_allowed_paths_in_worktree(&verified.canonical_cwd, &req.allowed)?;
+    let canonical_task_prompt = build_canonical_task_prompt(&verified, req)?;
+    let worker_prompt = build_worker_prompt(&verified.canonical_cwd_str, req)?;
+    execute_worktree_bound_inner(
+        base,
+        origin,
+        run_id,
+        &verified,
+        req,
+        &canonical_task_prompt,
+        &worker_prompt,
+        model,
+        None,
+        on_run_created.map(|cb| Box::new(cb) as development::OnRunCreatedHook),
+        move |cwd, prompt, timeout, _live_sink| {
+            capture(cwd, prompt, timeout)
+                .map(|ndjson| (ndjson, 0u64))
+                .map_err(|code| (code, None))
+        },
+        send,
+    )
+}
+
 /// Offline helper that exercises the full production read-only Git identity, clean baseline,
 /// equivalence, and bounded failure-detail path using an injected `GitCommandRunner`.
 #[allow(clippy::too_many_arguments)]
@@ -1966,6 +2012,7 @@ where
         &worker_prompt,
         model,
         Some(git_runner),
+        None,
         move |cwd, prompt, timeout, _live_sink| capture(cwd, prompt, timeout),
         send,
     )
@@ -1981,6 +2028,14 @@ where
 pub fn run_worktree(
     base: &Path,
     req: &WorktreeRequest,
+) -> Result<HandoffStartReport, &'static str> {
+    run_worktree_with_store_registration(base, req, false)
+}
+
+pub fn run_worktree_with_store_registration(
+    base: &Path,
+    req: &WorktreeRequest,
+    register_known_store: bool,
 ) -> Result<HandoffStartReport, &'static str> {
     let raw = match env::var_os("CODEX_THREAD_ID") {
         None => return Err("origin_missing"),
@@ -2006,6 +2061,13 @@ pub fn run_worktree(
         verify_allowed_paths_in_worktree(&verified.canonical_cwd, &req.allowed)?;
         let canonical_task_prompt = build_canonical_task_prompt(&verified, req)?;
         let worker_prompt = build_worker_prompt(&verified.canonical_cwd_str, req)?;
+        let on_run_created = if register_known_store {
+            Some(Box::new(|store_base: &Path| {
+                crate::monitor_stores::spawn_register_known_store_for_current_user(store_base);
+            }) as development::OnRunCreatedHook)
+        } else {
+            None
+        };
 
         execute_worktree_bound_inner(
             &base_canon,
@@ -2017,6 +2079,7 @@ pub fn run_worktree(
             &worker_prompt,
             live::MODEL,
             Some(&git_runner),
+            on_run_created,
             |cwd, prompt, timeout, live_sink| {
                 live::capture_agy_with_meta(
                     profile_ctx.agy_exe,

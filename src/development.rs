@@ -125,6 +125,8 @@ pub(crate) struct WorkerFailure {
     pub details: Option<Box<FailureDetails>>,
 }
 
+pub(crate) type OnRunCreatedHook = Box<dyn FnOnce(&std::path::Path) + Send + 'static>;
+
 pub(crate) struct MonitorLaunchSpec {
     pub mode: String,
     pub orchestrator: MonitorActor,
@@ -135,6 +137,7 @@ pub(crate) struct MonitorLaunchSpec {
     pub line_parser: Option<LiveLineParserFn>,
     pub session_config: Option<MonitorSessionConfig>,
     pub session_hooks: Option<MonitorSessionHooks>,
+    pub on_run_created: Option<OnRunCreatedHook>,
 }
 
 #[cfg(test)]
