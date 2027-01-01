@@ -732,6 +732,7 @@ fn b3_doctor_print_profile_inspects_candidates_without_executing_unknown_program
         .env("ProgramFiles(x86)", &fake_home)
         .env("PATH", &bin_dir)
         .env_remove("CODEX_THREAD_ID")
+        .env_remove("CODEX_APP_RUNTIME_CLI_PATH")
         .stdin(Stdio::null())
         .output()
         .expect("run pairtern doctor --print-profile");
@@ -1613,4 +1614,242 @@ fn m39_cli_help_restores_literal_usage_alongside_store_root() {
     assert!(text.contains("pairtern simulate"));
     assert!(text.contains("--store-root <DIR>"));
     assert!(text.contains("handoff doctor [--print-profile]"));
+}
+
+#[test]
+fn c1_doctor_reports_independent_failures_without_trusting_a_thread_or_candidate() {
+    let fx = ScopedDir::new("c1");
+    let root = fx.path();
+    let home = root.join("home");
+    let live = home.join(".pairtern-live/live.json");
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let run = |thread: bool, primary: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pairtern"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("USERPROFILE", &home)
+            .env("SYSTEMROOT", root)
+            .env("PATH", root)
+            .args(["handoff", "doctor"]);
+        if thread {
+            cmd.env("CODEX_THREAD_ID", ORIGIN_UUID);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let raw = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !raw.contains("SECRET") && !raw.contains(ORIGIN_UUID) && !raw.contains("codex.exe")
+        );
+        let j: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(j["diagnostic_code"], primary);
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["doctor"]["preflight_ok"], false);
+        assert_eq!(j["doctor"]["provider"], "Google Antigravity CLI (agy)");
+        if primary == "global_context" {
+            assert_eq!(j["doctor"]["local_ready"], false);
+        }
+        j["doctor"]["checks"].clone()
+    };
+    assert_eq!(
+        run(false, "environment_missing")["profile"]["code"],
+        "profile_missing"
+    );
+    fs::write(&live, vec![b' '; 8193]).unwrap();
+    assert_eq!(
+        run(true, "profile_missing")["profile"]["code"],
+        "profile_too_large"
+    );
+    fs::write(&live, "{").unwrap();
+    assert_eq!(run(true, "profile_invalid")["agy"]["status"], "not_checked");
+    let a = root.join("agy.exe");
+    let c = root.join("codex.exe");
+    let profile = json!({"agy":a,"codex":c,"agy_sha512":format!("{:x}",Sha512::digest(b"fixture")),"codex_sha256":format!("{:x}",Sha256::digest(b"fixture"))});
+    fs::write(&live, profile.to_string()).unwrap();
+    let checks = run(true, "host_changed");
+    assert_eq!(checks["codex"]["code"], "not_found");
+    assert_eq!(checks["agy"]["code"], "not_found");
+    fs::write(&c, "changed").unwrap();
+    fs::write(&a, "changed").unwrap();
+    let checks = run(true, "host_changed");
+    for key in ["agy", "codex"] {
+        assert_eq!(checks[key]["code"], "digest_changed");
+    }
+    fs::write(&c, "fixture").unwrap();
+    fs::write(&a, "fixture").unwrap();
+    let mut wrong = profile.clone();
+    wrong["codex"] = json!("relative/codex.exe");
+    wrong["agy"] = json!(root.join("other.exe"));
+    fs::write(&live, wrong.to_string()).unwrap();
+    let checks = run(true, "host_changed");
+    for key in ["codex", "agy"] {
+        assert_eq!(checks[key]["code"], "invalid_path");
+    }
+    fs::write(&live, profile.to_string()).unwrap();
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&c)
+            .unwrap();
+        assert_eq!(run(true, "host_changed")["codex"]["code"], "inaccessible");
+    }
+    fs::write(
+        &settings,
+        r#"{"useG1Credits":false,"modelProvider":"","colorScheme":"demo","trustedWorkspaces":[]}"#,
+    )
+    .unwrap();
+    let local = run(false, "environment_missing");
+    assert_eq!(local["settings"]["status"], "pass");
+    assert_eq!(local["version"]["status"], "not_checked");
+    assert_eq!(local["thread"]["code"], "origin_missing");
+    fs::write(home.join(".gemini/GEMINI.md"), "SECRET").unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/hooks.json"), "{}").unwrap();
+    fs::write(root.join("AGENTS.md"), "SECRET").unwrap();
+    for (raw, code) in [
+        (r#"{"SECRET":0}"#, "unknown_key"),
+        ("{", "invalid_json"),
+        (r#"{"useG1Credits":true}"#, "credits_conflict"),
+        (r#"{"modelProvider":"SECRET"}"#, "provider_conflict"),
+    ] {
+        fs::write(&settings, raw).unwrap();
+        let checks = run(true, "global_context");
+        assert_eq!(checks["instructions"]["status"], "fail");
+        assert_eq!(checks["hooks"]["status"], "fail");
+        assert_eq!(checks["settings"]["code"], code);
+        assert_eq!(checks["workspace"]["status"], "fail");
+        assert_eq!(checks["version"]["status"], "not_checked");
+        assert_eq!(checks["profile"]["status"], "warning");
+    }
+    assert_eq!(fs::read_to_string(live).unwrap(), profile.to_string());
+    assert!(!root.join(".pairtern").exists());
+    assert!(!home.join(".pairtern").exists());
+}
+
+#[test]
+fn c1_zip_quickstart_and_empty_preview_identify_the_native_cli() {
+    let preview = inspect_profile_candidates(&[], None);
+    let help = preview["installation_help"]["agy"].as_str().unwrap();
+    for text in [
+        include_str!("../README.md"),
+        include_str!("../README.zh-CN.md"),
+    ] {
+        let (intro, commands) = text.split_once("~~~powershell").unwrap();
+        for required in [
+            "Google Antigravity CLI (agy)",
+            "https://antigravity.google/docs/getting-started/?tab=cli",
+            "agy.exe",
+        ] {
+            assert!(intro.contains(required));
+            assert!(help.contains(required));
+        }
+        assert!(intro.contains("Gemini CLI"));
+        assert_eq!(
+            commands
+                .split("~~~")
+                .next()
+                .unwrap()
+                .trim()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                r".\pairtern.exe --help",
+                r".\pairtern.exe simulate flawed",
+                r".\ptern.cmd pending --summary"
+            ]
+        );
+    }
+}
+
+#[test]
+fn c1_setup_is_terminal_only_and_unknown_providers_never_start_jobs() {
+    use std::io::Write;
+    let fx = ScopedDir::new("setup-live");
+    let d = fx.path();
+    let home = d.join("home");
+    let live = home.join(".pairtern-live/live.json");
+    let cwd = d.join("store");
+    let wt = d.join("wt");
+    for dir in [live.parent().unwrap(), &cwd, &wt] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pairtern"))
+            .env_clear()
+            .current_dir(&cwd)
+            .env("USERPROFILE", &home)
+            .env("SYSTEMROOT", d)
+            .env("CODEX_THREAD_ID", ORIGIN_UUID)
+            .env("PATH", d)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    assert_eq!(run(&["setup", "--yes"], "").status.code(), Some(2));
+    assert_eq!(
+        run(&["setup", "--agy", "relative"], "").status.code(),
+        Some(2)
+    );
+    let piped = run(&["setup"], "SAVE\n");
+    assert_eq!(piped.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&piped.stderr).contains("interactive_terminal_required"));
+    assert!(!live.exists());
+    let a = d.join("agy.exe");
+    let c = d.join("codex.exe");
+    for path in [&a, &c] {
+        fs::write(path, "fixture").unwrap();
+    }
+    let preview = run(&["handoff", "doctor", "--print-profile"], "");
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(preview["profile_template"]["codex"].is_null());
+    assert!(preview["profile_template"]["agy"].is_null());
+    assert!(!live.exists());
+    let digest = format!("{:x}", Sha512::digest(b"fixture"));
+    let code = "provider_compatibility_unverified";
+    assert_eq!(
+        pairtern::native::capture_agy(&a, &digest, &wt, "offline", 30),
+        Err(code)
+    );
+    fs::create_dir(cwd.join("src")).unwrap();
+    fs::write(cwd.join("src/a.rs"), "let n = 1;\n").unwrap();
+    let bundle = pairtern::bundle::pack(
+        &cwd,
+        &json!({"goal":"raise n","files":[{"path":"src/a.rs","first":1,"last":1}]}).to_string(),
+    )
+    .unwrap();
+    let request =
+        json!({"worktree":wt,"prompt":"offline","timeout_secs":120,"allowed":["src/a.rs"]})
+            .to_string();
+    for version in [None, Some("1.6.5"), Some("9.9.9")] {
+        let mut p = json!({"agy":a,"codex":c,"agy_sha512":digest,"codex_sha256":format!("{:x}",Sha256::digest(b"fixture"))});
+        if let Some(v) = version {
+            p["agy_version"] = json!(v);
+        }
+        fs::write(&live, p.to_string()).unwrap();
+        for (action, input) in [
+            ("develop", "offline"),
+            ("bundle", bundle.as_str()),
+            ("worktree", request.as_str()),
+        ] {
+            let out = run(&["handoff", action], input);
+            let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(j["diagnostic_code"], code, "{action}");
+            assert!(j["run_id"].is_null());
+            assert!(!cwd.join(".pairtern").exists());
+            assert_eq!(fs::read_to_string(&live).unwrap(), p.to_string());
+        }
+    }
 }

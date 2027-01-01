@@ -267,6 +267,82 @@ fn validate_trusted_instruction_file(path: &Path) -> Check<()> {
     Ok(())
 }
 
+const INSTRUCTIONS: &[&str] = &[
+    "GEMINI.md",
+    "AGENTS.md",
+    "config/GEMINI.md",
+    "config/AGENTS.md",
+];
+const HOOKS: &[&str] = &["config/hooks.json", "antigravity-cli/hooks.json"];
+
+fn check_global(home: &Path, items: &[&str]) -> Check<()> {
+    let gemini = home.join(".gemini");
+    for item in items {
+        let path = gemini.join(item);
+        if path.try_exists().map_err(|_| "context")? {
+            require(
+                fs::metadata(path).map_err(|_| "context")?.len() == 0,
+                "global_context",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_settings(home: &Path) -> Check<()> {
+    let cfg = home.join(".gemini/antigravity-cli/settings.json");
+    if !cfg.try_exists().map_err(|_| "inaccessible")? {
+        return Ok(());
+    }
+    let raw = fs::read(cfg).map_err(|_| "inaccessible")?;
+    let raw = std::str::from_utf8(&raw).map_err(|_| "invalid_json")?;
+    let v: Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| "invalid_json")?;
+    let obj = v.as_object().ok_or("invalid_format")?;
+    require(
+        v.get("useG1Credits").is_none_or(|x| x == false),
+        "credits_conflict",
+    )?;
+    require(
+        v.get("modelProvider").is_none_or(|x| x == ""),
+        "provider_conflict",
+    )?;
+    require(
+        obj.keys().all(|s| {
+            matches!(
+                s.as_str(),
+                "colorScheme" | "trustedWorkspaces" | "useG1Credits" | "modelProvider"
+            )
+        }),
+        "unknown_key",
+    )
+}
+
+fn check_private_workspace(home: &Path, cwd: &Path) -> Check<()> {
+    for dir in cwd.ancestors() {
+        for name in [
+            "GEMINI.md",
+            "AGENTS.md",
+            ".agent",
+            ".agents",
+            ".gemini",
+            "hooks.json",
+            "docker.exe",
+        ] {
+            if dir.as_os_str().eq_ignore_ascii_case(home.as_os_str())
+                && matches!(name, ".gemini" | ".agents")
+            {
+                continue;
+            }
+            require(
+                !dir.join(name).try_exists().map_err(|_| "context")?,
+                "workspace_context",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Audits global `.gemini` configuration and workspace/ancestor context isolation.
 ///
 /// - `ContextMode::Proposal` stays minimal and rejects all instruction/agent/hooks files in
@@ -276,65 +352,11 @@ fn validate_trusted_instruction_file(path: &Path) -> Check<()> {
 ///   inside `cwd` (`workspace_hooks_or_settings`) and rejecting any instruction/agent/hooks/
 ///   settings files in ancestor directories above `cwd` (`ancestor_context_risk`).
 pub fn check_context_for_mode(home: &Path, cwd: &Path, mode: ContextMode) -> Check<()> {
-    let gemini = home.join(".gemini");
-    for item in [
-        "GEMINI.md",
-        "AGENTS.md",
-        "config/GEMINI.md",
-        "config/AGENTS.md",
-        "config/hooks.json",
-        "antigravity-cli/hooks.json",
-    ] {
-        let path = gemini.join(item);
-        require(
-            !path.try_exists().map_err(|_| "context")?
-                || fs::metadata(path).is_ok_and(|m| m.len() == 0),
-            "global_context",
-        )?;
-    }
-    let cfg = gemini.join("antigravity-cli/settings.json");
-    if cfg.try_exists().map_err(|_| "settings")? {
-        let raw = fs::read_to_string(cfg).map_err(|_| "settings")?;
-        let v: Value =
-            serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| "settings")?;
-        require(
-            v.as_object().is_some_and(|o| {
-                o.keys().all(|s| {
-                    matches!(
-                        s.as_str(),
-                        "colorScheme" | "trustedWorkspaces" | "useG1Credits" | "modelProvider"
-                    )
-                })
-            }) && v.get("useG1Credits").is_none_or(|x| x == false)
-                && v.get("modelProvider").is_none_or(|x| x == ""),
-            "settings",
-        )?;
-    }
-
+    check_global(home, INSTRUCTIONS)?;
+    check_global(home, HOOKS)?;
+    check_settings(home).map_err(|_| "settings")?;
     match mode {
-        ContextMode::Proposal => {
-            for dir in cwd.ancestors() {
-                for name in [
-                    "GEMINI.md",
-                    "AGENTS.md",
-                    ".agent",
-                    ".agents",
-                    ".gemini",
-                    "hooks.json",
-                    "docker.exe",
-                ] {
-                    if dir.as_os_str().eq_ignore_ascii_case(home.as_os_str())
-                        && matches!(name, ".gemini" | ".agents")
-                    {
-                        continue;
-                    }
-                    require(
-                        !dir.join(name).try_exists().map_err(|_| "context")?,
-                        "workspace_context",
-                    )?;
-                }
-            }
-        }
+        ContextMode::Proposal => check_private_workspace(home, cwd)?,
         ContextMode::Worktree => {
             // Inside the worktree root: allow trusted regular UTF-8 project instruction files,
             // but block hooks/settings/agent directories and shadowed docker.exe.
@@ -1208,12 +1230,15 @@ impl Client<'_> {
             .map(|o| o.stdout)
     }
 
+    fn version(&self) -> Check<String> {
+        let output = self.call(&preflight_cli_args(), None, 30, None)?;
+        let version = output.trim();
+        require(is_valid_version_string(version), "provider_version")?;
+        Ok(version.to_owned())
+    }
+
     fn preflight(&self, expected_version: &str) -> Check<()> {
-        let args = preflight_cli_args();
-        require(
-            self.call(&args, None, 30, None)?.trim() == expected_version,
-            "provider_version",
-        )
+        require(self.version()? == expected_version, "provider_version")
     }
 
     fn propose(&self, prompt: &str, live_sink: Option<MonitorLiveSink>) -> Check<Proposal> {
@@ -1264,10 +1289,10 @@ fn load_profile_from_home(home: &Path) -> Check<(PathBuf, Profile)> {
 /// Only a trusted local caller supplies the process environment and private home.
 fn launch_inner(
     base: &Path,
-    prompt: Option<&str>,
+    prompt: &str,
     mode: &str,
     register_known_store: bool,
-) -> Check<Option<HandoffStartReport>> {
+) -> Check<HandoffStartReport> {
     let raw = variable("CODEX_THREAD_ID")?;
     let binding = OriginBinding::resolve(Some(&raw)).map_err(|_| "origin_invalid")?;
     let home = PathBuf::from(variable("USERPROFILE")?);
@@ -1289,6 +1314,7 @@ fn launch_inner(
     let _host = policy.verify().ok_or("host_changed")?;
     let exe = Path::new(&profile.agy);
     let _agy = verify_agy_pin(exe, &profile.agy_sha512)?;
+    require_verified_provider(&profile.agy_sha512, profile.agy_version.as_deref())?;
     let run = crate::workflow::generate_run_id("dev").map_err(|_| "run_id")?;
     let work = root.join(run.as_str());
     check_context_for_mode(&home, &root, ContextMode::Proposal)?;
@@ -1301,9 +1327,6 @@ fn launch_inner(
     };
     let result = (|| {
         client.preflight(profile.expected_agy_version())?;
-        let Some(prompt) = prompt else {
-            return Ok(None);
-        };
         let on_run_created = if register_known_store {
             let home_for_reg = home.clone();
             Some(Box::new(move |store_base: &Path| {
@@ -1337,7 +1360,6 @@ fn launch_inner(
         crate::development::start_bound(base, &binding, run, job, |request| {
             NativeTransport(policy).send(request)
         })
-        .map(Some)
         .map_err(|_| "handoff_interrupted_check_pending")
     })();
     let _ = fs::remove_dir(&work);
@@ -1357,7 +1379,7 @@ pub fn develop_with_store_registration(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
     )?;
-    launch_inner(base, Some(prompt), "develop", register_known_store)?.ok_or("missing_delivery")
+    launch_inner(base, prompt, "develop", register_known_store)
 }
 
 pub fn develop_bundle(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
@@ -1373,11 +1395,39 @@ pub fn develop_bundle_with_store_registration(
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
     )?;
-    launch_inner(base, Some(prompt), "bundle", register_known_store)?.ok_or("missing_delivery")
+    launch_inner(base, prompt, "bundle", register_known_store)
 }
 
+fn preflight_in_private_dir(root: &Path, run: &crate::RunId, profile: &Profile) -> Check<()> {
+    require(
+        version_in_private_dir(root, run, Path::new(&profile.agy))?
+            == profile.expected_agy_version(),
+        "provider_version",
+    )
+}
+
+fn version_in_private_dir(root: &Path, run: &crate::RunId, exe: &Path) -> Check<String> {
+    let preflight_dir = root.join(run.as_str());
+    fs::create_dir(&preflight_dir).map_err(|_| "worker_directory")?;
+    let preflight_result = {
+        let client = Client {
+            exe,
+            cwd: &preflight_dir,
+            settings: settings(),
+            env_profile: EnvProfile::Minimal,
+        };
+        client.version()
+    };
+    let _ = fs::remove_dir(&preflight_dir);
+    preflight_result
+}
+
+#[path = "doctor.rs"]
+mod diagnostics;
+pub use diagnostics::doctor_report;
+
 pub fn doctor() -> Check<()> {
-    launch_inner(Path::new("."), None, "doctor", false).map(|_| ())
+    doctor_report().0
 }
 
 /// Offline helper that executes a monitored proposal (`develop` or `bundle`) with injected
@@ -1540,206 +1590,18 @@ fn hash_file_sha256_readonly(path: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
-/// Inspects candidate executable paths and computes SHA-512/SHA-256 digests strictly by reading
-/// file bytes without executing any unknown programs, without writing `live.json`, and without
-/// querying accounts, logins, usage, quota, or available models.
-pub fn inspect_profile_candidates(
-    search_dirs: &[PathBuf],
-    existing_profile_bytes: Option<&[u8]>,
-) -> Value {
-    let existing = existing_profile_bytes.and_then(|b| parse_profile_bytes(b).ok());
+#[path = "discovery.rs"]
+mod discovery;
+pub use discovery::{inspect_profile_candidates, print_profile};
 
-    let mut seen_agy: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut seen_codex: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut seen_git: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut agy_candidates: Vec<Value> = Vec::new();
-    let mut codex_candidates: Vec<Value> = Vec::new();
-    let mut git_candidates: Vec<Value> = Vec::new();
+#[path = "setup.rs"]
+mod setup;
+pub use setup::setup_interactive;
 
-    for dir in search_dirs {
-        let Some(_) = normalize_drive_path_components(dir) else {
-            continue;
-        };
-        if !is_clean_trusted_path(dir) {
-            continue;
-        }
-        let agy_path = dir.join("agy.exe");
-        if is_clean_trusted_path(&agy_path)
-            && let Some(norm) = normalize_drive_path_components(&agy_path)
-            && seen_agy.insert(norm)
-            && let Some(sha512) = hash_file_sha512_readonly(&agy_path)
-        {
-            let path_str = agy_path.to_string_lossy().into_owned();
-            let matches_existing_pin = existing
-                .as_ref()
-                .is_some_and(|p| p.agy.eq_ignore_ascii_case(&path_str) && p.agy_sha512 == sha512);
-            let version = if matches_existing_pin {
-                existing
-                    .as_ref()
-                    .map(|p| p.expected_agy_version().to_string())
-            } else {
-                None
-            };
-            agy_candidates.push(json!({
-                "path": path_str,
-                "sha512": sha512,
-                "version": version,
-                "matches_existing_pin": matches_existing_pin,
-                "version_confirmation_required": !matches_existing_pin,
-            }));
-        }
-
-        let codex_path = dir.join("codex.exe");
-        if is_clean_trusted_path(&codex_path)
-            && let Some(norm) = normalize_drive_path_components(&codex_path)
-            && seen_codex.insert(norm)
-            && let Some(sha256) = hash_file_sha256_readonly(&codex_path)
-        {
-            let path_str = codex_path.to_string_lossy().into_owned();
-            let matches_existing_pin = existing.as_ref().is_some_and(|p| {
-                p.codex.eq_ignore_ascii_case(&path_str) && p.codex_sha256 == sha256
-            });
-            codex_candidates.push(json!({
-                "path": path_str,
-                "sha256": sha256,
-                "matches_existing_pin": matches_existing_pin,
-            }));
-        }
-
-        let git_path = dir.join("git.exe");
-        if is_clean_trusted_path(&git_path)
-            && let Some(norm) = normalize_drive_path_components(&git_path)
-            && seen_git.insert(norm)
-            && let Some(sha256) = hash_file_sha256_readonly(&git_path)
-        {
-            let path_str = git_path.to_string_lossy().into_owned();
-            let matches_existing_pin = existing.as_ref().is_some_and(|p| {
-                p.git
-                    .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(&path_str))
-                    && p.git_sha256.as_deref() == Some(sha256.as_str())
-            });
-            git_candidates.push(json!({
-                "path": path_str,
-                "sha256": sha256,
-                "matches_existing_pin": matches_existing_pin,
-            }));
-        }
-    }
-
-    let template_agy = agy_candidates
-        .first()
-        .and_then(|v| v["path"].as_str())
-        .unwrap_or("<absolute path to agy.exe>");
-    let template_agy_sha512 = agy_candidates
-        .first()
-        .and_then(|v| v["sha512"].as_str())
-        .unwrap_or("<128 lowercase hex digits>");
-    let template_agy_version = agy_candidates
-        .first()
-        .and_then(|v| v["version"].as_str())
-        .unwrap_or("<confirm manually via agy --version after verifying installer/signature>");
-    let template_codex = codex_candidates
-        .first()
-        .and_then(|v| v["path"].as_str())
-        .unwrap_or("<absolute path to codex.exe>");
-    let template_codex_sha256 = codex_candidates
-        .first()
-        .and_then(|v| v["sha256"].as_str())
-        .unwrap_or("<64 lowercase hex digits>");
-
-    json!({
-        "ok": true,
-        "action": "doctor",
-        "mode": "print_profile",
-        "saved": false,
-        "trusted": false,
-        "executed_unknown_programs": false,
-        "profile_path_hint": r"%USERPROFILE%\.pairtern-live\live.json",
-        "candidates": {
-            "agy": agy_candidates,
-            "codex": codex_candidates,
-            "git": git_candidates,
-        },
-        "profile_template": {
-            "agy": template_agy,
-            "agy_sha512": template_agy_sha512,
-            "agy_version": template_agy_version,
-            "codex": template_codex,
-            "codex_sha256": template_codex_sha256,
-        },
-        "delivery_outcome": "unknown",
-        "notification_status": "unknown",
-        "review_status": "unknown",
-        "ack_status": "unknown",
-    })
-}
-
-/// Produces candidate paths and executable hashes/version for `pairtern handoff doctor --print-profile`
-/// without trusting, saving, or executing unknown programs and without querying accounts/quota/models.
-pub fn print_profile() -> Check<Value> {
-    let process_cwd = env::current_dir().ok();
-    let proc_norm = process_cwd
-        .as_deref()
-        .and_then(normalize_drive_path_components);
-    let mut dirs: Vec<PathBuf> = Vec::new();
-
-    if let Ok(home) = env::var("USERPROFILE") {
-        let home_path = PathBuf::from(&home);
-        let existing_path = home_path.join(".pairtern-live").join("live.json");
-        let existing_bytes = if is_clean_trusted_path(&existing_path)
-            && fs::metadata(&existing_path)
-                .is_ok_and(|m| m.is_file() && m.len() <= MAX_PROFILE_BYTES)
-        {
-            fs::read(&existing_path).ok()
-        } else {
-            None
-        };
-        if let Some(ref bytes) = existing_bytes
-            && let Ok(parsed) = parse_profile_bytes(bytes)
-        {
-            for raw in [
-                Some(parsed.agy.as_str()),
-                Some(parsed.codex.as_str()),
-                parsed.git.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Some(parent) = Path::new(raw).parent() {
-                    dirs.push(parent.to_path_buf());
-                }
-            }
-        }
-        if let Ok(local_app) = env::var("LOCALAPPDATA") {
-            let la = PathBuf::from(local_app);
-            dirs.push(la.join("Programs").join("Antigravity").join("bin"));
-            dirs.push(la.join("Programs").join("Codex"));
-        }
-        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Ok(pf) = env::var(key) {
-                let p = PathBuf::from(pf);
-                dirs.push(p.join("Git").join("cmd"));
-                dirs.push(p.join("Git").join("mingw64").join("bin"));
-            }
-        }
-        if let Some(raw_path) = env::var_os("PATH") {
-            for entry in env::split_paths(&raw_path) {
-                let Some(norm) = normalize_drive_path_components(&entry) else {
-                    continue;
-                };
-                if let Some(ref pn) = proc_norm
-                    && norm == *pn
-                {
-                    continue;
-                }
-                dirs.push(entry);
-            }
-        }
-        return Ok(inspect_profile_candidates(&dirs, existing_bytes.as_deref()));
-    }
-
-    Err("environment_missing")
+// Offline doubles establish adapter behavior only. Neither a profile
+// nor a version string attests to the provider's billing, approvals and event semantics.
+fn require_verified_provider(_digest: &str, _version: Option<&str>) -> Check<()> {
+    Err("provider_compatibility_unverified")
 }
 
 pub(super) struct LiveProfileContext<'a> {
@@ -1778,23 +1640,12 @@ pub(super) fn run_with_live_profile<T>(
     let _host = policy.verify().ok_or("host_changed")?;
     let exe = Path::new(&profile.agy);
     let _agy = verify_agy_pin(exe, &profile.agy_sha512)?;
+    require_verified_provider(&profile.agy_sha512, profile.agy_version.as_deref())?;
     check_context_for_mode(&home, &root, ContextMode::Proposal)?;
     if let Some(dir) = extra_context_dir {
         check_context_for_mode(&home, dir, ContextMode::Worktree)?;
     }
-    let preflight_dir = root.join(run.as_str());
-    fs::create_dir(&preflight_dir).map_err(|_| "worker_directory")?;
-    let preflight_result = {
-        let client = Client {
-            exe,
-            cwd: &preflight_dir,
-            settings: settings(),
-            env_profile: EnvProfile::Minimal,
-        };
-        client.preflight(profile.expected_agy_version())
-    };
-    let _ = fs::remove_dir(&preflight_dir);
-    preflight_result?;
+    preflight_in_private_dir(&root, run, &profile)?;
     let ctx = LiveProfileContext {
         agy_exe: exe,
         agy_sha512: &profile.agy_sha512,
@@ -1936,6 +1787,7 @@ pub(super) fn capture_agy_with_meta(
     .map_err(fail)?;
     let cwd_str = cwd.to_str().ok_or_else(|| fail("workspace_path"))?;
     let _pin = verify_agy_pin(exe, sha512).map_err(fail)?;
+    require_verified_provider(sha512, None).map_err(fail)?;
 
     let mut input = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
         .map_err(|_| fail("prompt"))?;

@@ -19,6 +19,7 @@ PairTern | Development handoff and offline simulation
 
 Usage:
   pairtern --help
+  pairtern setup [--agy <ABSOLUTE_EXE>] [--codex <ABSOLUTE_EXE>]  Interactive Windows setup
   pairtern status <RUN_ID>
   pairtern pending [--json | --summary]
   pairtern monitor-snapshot [--limit <N>]
@@ -65,9 +66,15 @@ Offline simulation command (writes local .pairtern/ under store root):
                      Scenarios: correct, flawed, failure
                      Optional --stop-after stages: delivery, claim, resolution
 
-Handoff operations (single JSON output; pack and doctor --print-profile are offline, others require CODEX_THREAD_ID):
-  handoff doctor     Check pinned executables, context isolation, and confirmed CLI
-                     version without querying login, account, usage, quota, or models
+Windows setup requires a terminal. Verify the installation before typing SAVE.
+Setup and offline simulation are available. Live dispatch is blocked because
+provider approval, spending and event semantics have not been verified.
+
+Handoff operations (single JSON output, original CODEX_THREAD_ID required except
+for offline pack, doctor --print-profile and local doctor checks):
+  handoff doctor     Check local pins and context even without a Codex thread.
+                     Full preflight requires the original thread and a pinned
+                     Google Antigravity CLI (agy). No login, quota or model queries.
   handoff doctor --print-profile
                      Print candidate paths and executable hashes/version without
                      auto-trusting, saving live.json, or executing unknown programs
@@ -281,6 +288,26 @@ fn run_cli() -> ExitCode {
     }
 
     let args_ref: Vec<&str> = str_args.iter().map(String::as_str).collect();
+    if let ["setup", args @ ..] = args_ref.as_slice() {
+        #[cfg(windows)]
+        return match pairtern::native::setup_interactive(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("Setup stopped ({code}). No profile change.");
+                ExitCode::from(if code == "usage_invalid_arguments" {
+                    2
+                } else {
+                    1
+                })
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            let _ = args;
+            eprintln!("setup requires Windows.");
+            return ExitCode::from(1);
+        }
+    }
     let is_handoff = args_ref.contains(&"handoff");
     let (store_root, filtered) = match extract_store_root(&args_ref) {
         Ok(parsed) => parsed,

@@ -10,7 +10,7 @@
 
 ## CLI 接口（`ptern handoff`）
 
-所有交接 CLI 操作默认以当前工作目录（`cwd`）作为 `.pairtern/` 根目录，也可通过可选的 `--store-root <DIR>` 显式指定稳定私人存储根目录（子命令前后均可传入；相对路径、UNC 路径、路径穿越、符号链接、联接点与重解析点均以退出码 `2` 零写入拒绝）。来源身份严格从环境变量 `CODEX_THREAD_ID` 经 `pairtern::trusted::OriginBinding::resolve` 解析（不支持参数覆盖或默认身份；离线的 `handoff pack` 与 `handoff doctor --print-profile` 无需 `CODEX_THREAD_ID`），并在标准输出返回**单个 JSON 对象**。
+所有交接 CLI 操作默认以当前工作目录（`cwd`）作为 `.pairtern/` 根目录，也可通过可选的 `--store-root <DIR>` 显式指定稳定私人存储根目录（子命令前后均可传入；相对路径、UNC 路径、路径穿越、符号链接、联接点与重解析点均以退出码 `2` 零写入拒绝）。来源身份严格从环境变量 `CODEX_THREAD_ID` 经 `pairtern::trusted::OriginBinding::resolve` 解析（不支持参数覆盖或默认身份；离线的 `handoff pack` 与 `handoff doctor --print-profile` 无需 `CODEX_THREAD_ID`，普通 `handoff doctor` 可在缺线程时返回本地检查，但完整预检仍失败），并在标准输出返回**单个 JSON 对象**。
 
 ### 子命令
 
@@ -44,10 +44,12 @@
 1. **启动前策略拒绝（`Preflight`）**：退出码 `1`，`diagnostic_code` 为 `"start_preflight_blocked"`，`.pairtern/` 下零运行写入，不回显可执行文件路径或原始诊断。
 2. **已交付后 `LaunchBlocked`**：退出码 `1`，`diagnostic_code` 为 `"notification_rejected"` 且 `notification_reason_code` 为 `"launch_blocked"`，完整保留 `run_id`、交付记录与拒绝回执 `receipt.json`。随后多次调用 `ptern handoff inspect <RUN_ID>` 仅做只读校验，不增加传输调用次数、`receipt.json` 字节完全不变、不给出自动重试指令，也不回显可执行文件路径或原始诊断。
 
+真实派发目前受兼容性门槛阻断。以下真实任务示例仅供参考。选择或更新程序请在交互终端运行 `ptern setup`，参阅[配置与诊断](live.zh-CN.md)。
+
 ### CLI 使用示例（`ptern handoff`）
 
 ```powershell
-$env:CODEX_THREAD_ID = "11111111-2222-4333-8444-555555555555"
+# 仅从原可信 Codex 会话运行。不要手填或覆盖 CODEX_THREAD_ID。
 
 # 当前真实发送策略未启用：此命令以退出码 1 拒绝且零写入。
 ptern handoff start correct

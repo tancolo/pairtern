@@ -2,16 +2,16 @@
 
 English · [简体中文](live.zh-CN.md) · [Handoff](handoff.md) · [Development](development.md)
 
-This guide covers the complete Windows M3.8-B workflow: local developer environment, account-independent profile setup and upgrade, Windows build, clean linked Git worktree preparation, truly asynchronous one-shot bounded dispatch, same-thread wake and notification recovery without polling, exclusive claim, failure evidence, independent review, explicit decision and finish/ACK, and separately authorized integration. Proposal-only modes (`handoff develop` and `handoff bundle`) remain documented at the end.
+For the Windows ZIP, start with the [offline walkthrough](../README.md) and skip section 2. For live work, prepare the target environment and check the programs and profile in section 3.
 
 ## Permanent safety boundaries (P0-A and P0-B)
 
-- **P0-A (No account, login, model, or quota management)**: PairTern never queries or modifies logins, identity, accounts, subscriptions, model availability, quota, or credentials across `doctor`, `--print-profile`, `develop`, `bundle`, or `worktree`. It never binds accounts; it preserves only ignored legacy `account_sha256` key compatibility, executable file pins, and thread/session binding.
+- **P0-A (No account, login, model, or quota management)**: PairTern never queries or modifies logins, identity, accounts, subscriptions, model availability, quota, or credentials across `setup`, `doctor`, `--print-profile`, `develop`, `bundle`, or `worktree`. It never binds accounts; it preserves only ignored legacy `account_sha256` key compatibility, executable file pins, and thread/session binding.
 - **P0-B (No new spending, payment confirmation, or auto-retry)**: PairTern never performs, forwards, requests, or confirms new spending, upgrades, renewals, credits/overage enablement, top-ups, limit increases, payment-path changes, account auto-switches, or automatic retries after refusal. Runtime policy preserves `useG1Credits: false`, `modelProvider: ""`, terminal sandbox, native approvals, tool denials, fixed argv, and no auto-confirm. Conflicting structured payment, approval, or control requests inside provider streams (including inside `result` or nested `metadata`, even alongside `status: "SUCCESS"`) are rejected fail-closed before success is accepted. Any account or billing change must be performed manually by the user via the official app or web portal.
 
-## 1. Local environment and developer shell
+## 1. Target project environment
 
-Launch from a Windows x64 **MSVC Visual Studio Developer PowerShell** so `rustc.exe`, `link.exe`, `LIB`, and `INCLUDE` are inherited cleanly by both Cargo and worktree runs:
+Prepare the tools required by the target project. For example, for a Windows x64 MSVC Rust target, open Visual Studio Developer PowerShell in the target folder and check the selected tools and environment.
 
 ~~~powershell
 Get-Command rustup, rustc.exe, cargo.exe, link.exe, git.exe | Select-Object Name, Source
@@ -19,9 +19,9 @@ $env:LIB -ne $null; $env:INCLUDE -ne $null
 $env:PAIRTERN_RUSTFMT = (rustup which rustfmt)
 ~~~
 
-Verify that `rust-toolchain.toml` resolves `1.101.0-x86_64-pc-windows-msvc` and `link.exe` points to MSVC (not Git's Unix `link.exe`). A successful host build alone does not guarantee MSVC environment variables are present unless you start from the developer shell.
+The target may select another Rust version. Check that the linker comes from MSVC and prepare the shell before starting the native host. Child processes inherit a filtered environment. No global PATH change is required.
 
-## 2. Windows build
+## 2. Building PairTern from source only (Rust 1.101.0, Windows x64 MSVC)
 
 Build and check both debug and release profiles from the repository root (pass `--config .local/offline.toml` when using a prepared local vendor directory):
 
@@ -37,42 +37,52 @@ cargo test --release --frozen --no-fail-fast
 
 Copy or pin the built `pairtern.exe` to a stable absolute private directory outside any worktree (for example, `D:\Private Tools\pairtern\pairtern.exe`) so later turns can reference the exact pinned executable safely even when paths contain spaces.
 
-## 3. CLI and profile upgrade (account-independent)
+## 3. Select installations and recover after upgrades
 
-Per **P0-A** and **P0-B**, PairTern **never** queries login state, accounts, subscriptions, usage, quota, or available models across `doctor`, `develop`, `bundle`, `worktree`, or `--print-profile`. Generated profiles contain **no credentials and no `account_sha256`**.
+**This build supports configuration and offline simulation. Live dispatch is paused.** No AGY release has sufficient evidence for all required spending controls, native approvals and event semantics. Both existing and new profiles are subject to this check. Even a matching version and digest cannot clear `provider_compatibility_unverified`. Live operations from section 4 onward are reference material only.
 
-Inspect candidate executable paths and file hashes without executing unknown programs or writing any file:
-
-~~~powershell
-$bin = 'D:\Private Tools\pairtern\pairtern.exe'
-& $bin handoff doctor --print-profile | ConvertFrom-Json
-~~~
-
-`doctor --print-profile` returns `saved: false`, `trusted: false`, and `executed_unknown_programs: false`. Before writing or upgrading `%USERPROFILE%\.pairtern-live\live.json`:
-
-1. Independently verify the `agy.exe`, `codex.exe`, and (optional) `git.exe` installers, digital signatures, and SHA-512/SHA-256 digests.
-2. Manually confirm the exact AGY CLI version string with `agy --version` and pair it with `agy_sha512` as `agy_version`. Existing profiles that omit `agy_version` default to the prior verified version (`1.6.5`).
-3. Save `%USERPROFILE%\.pairtern-live\live.json` under user-only permissions (outside any project repository):
-
-~~~json
-{
-  "agy": "C:\\path\\to\\agy.exe",
-  "agy_sha512": "<128 lowercase hex digits>",
-  "agy_version": "1.6.5",
-  "codex": "C:\\path\\to\\codex.exe",
-  "codex_sha256": "<64 lowercase hex digits>"
-}
-~~~
-
-Optional paired `"git"` and `"git_sha256"` keys may also be pinned (both must be present if used). Legacy `"account_sha256"` in existing profiles is ignored for backward compatibility, while duplicate JSON keys at any depth, positional JSON arrays, and unknown keys are strictly rejected. AGY auto-update is disabled for child processes, `useG1Credits` is forced `false`, `modelProvider` is restricted to `""`, and there is no auto-confirm, paid fallback, or automatic retry.
-
-Verify the profile with `doctor` (requires the current `CODEX_THREAD_ID` from the trusted Codex session; executes only `agy --version` against the pinned binary):
+Live work requires Codex and **Google Antigravity CLI (agy)**. The desktop app, IDE and Gemini CLI cannot substitute for `agy.exe`. See [Google’s installation guide](https://antigravity.google/docs/getting-started/?tab=cli) if it is missing. Extract the ZIP to a private folder outside the project and open interactive PowerShell there.
 
 ~~~powershell
-$bin = 'D:\Private Tools\pairtern\pairtern.exe'
-& $bin handoff doctor
-if ($LASTEXITCODE -ne 0) { throw "Preflight failed" }
+$bin = (Resolve-Path .\pairtern.exe).Path
+& $bin setup
 ~~~
+
+1. Verify the installation source, role and full path. For a read-only preview use `& $bin handoff doctor --print-profile`. It never runs candidates or writes the profile. Only matching pins populate the template. Keep this output private because it contains paths and digests.
+2. Select by number when several installations appear. Even one new candidate requires your confirmation. Type `SAVE` yourself only after verifying the files. Press Enter to cancel. Pipes, redirection and silent confirmation are rejected. A process with the same privileges could still simulate input.
+3. PairTern computes AGY SHA-512 and Codex SHA-256. On first selection, AGY replacement, migration of a missing legacy version or an explicit `--agy`, confirmation allows one `--version` call on that file. Codex is never executed during setup. No copying hashes, manual version command or JSON editing is required.
+
+**Missing installation** — Check that the file exists. Discovery checks recorded paths, filtered PATH, `%LOCALAPPDATA%\agy\bin` and a small set of installation folders. The current Codex host hint is displayed first and cannot override a valid selection. Duplicate paths retain their source labels. Files directly in the current folder, Git worktrees and paths through reparse points are excluded. For custom locations, supply either or both verified absolute paths. Replace the examples below with your paths.
+
+~~~powershell
+& $bin setup --agy 'D:\CLI Tools\agy.exe' --codex 'D:\CLI Tools\codex.exe'
+~~~
+
+**After an upgrade** — Run `setup` again. Unchanged valid pins need no confirmation. A Codex-only change preserves the recorded AGY version. Select a new location if the old one disappeared. Use `--codex` to change a valid selection when the host hint conflicts. Use `--agy` to refresh a stale version. Review context conflicts using the table below and keep personal settings intact.
+
+The profile at `%USERPROFILE%\.pairtern-live\live.json` relies on Windows user-directory permissions. Setup rechecks the files and profile before atomically replacing the profile from the same directory. Failed writes leave the previous record intact. Review concurrent edits before proceeding. Legacy diagnostics fall back to `1.6.5` for a missing version. New profiles never inherit that default. Rewrites preserve optional Git pins and omit the ignored legacy account field. Digests detect changes but cannot prove initial provenance or protect against a peer able to rewrite both files and configuration.
+
+### Reading diagnostics
+
+Run this in ordinary PowerShell. Read the individual results before deciding whether preflight passed.
+
+~~~powershell
+$result = & $bin handoff doctor | ConvertFrom-Json
+$result.doctor.checks | ConvertTo-Json -Depth 4
+if ($LASTEXITCODE -ne 0 -or $result.ok -ne $true) { throw "Preflight blocked" }
+~~~
+
+- `doctor.local_ready` covers static local environment, profile, executable pins and context checks. Each status is `pass`, `warning`, `fail` or `not_checked`. A missing legacy version field produces a warning.
+- Without a thread, local results remain available with top-level `ok=false`, `diagnostic_code=environment_missing` and exit 1. Return to the original trusted Codex session. Never set `CODEX_THREAD_ID` manually. Only after thread and prerequisite checks pass does the pinned program run once with `--version`.
+- `doctor.preflight_ok` mirrors top-level `ok`. Success covers this preflight only. It cannot establish worktree readiness, queue availability, model access or billing conditions. Stop before dispatch if spending restrictions, approvals or the event protocol are unverified for the version.
+
+|Check|Next step|
+|---|---|
+|profile|Check private profile existence, read access, the 8192-byte limit, JSON format and pins.|
+|codex, agy, version|Distinguish missing, inaccessible and invalid paths from changed digests and version mismatches. Verify location, access and source before changing pins.|
+|instructions, hooks|Review global instructions under `.gemini` and its config folder, and hooks.json under config or antigravity-cli. Keep personal files intact.|
+|settings|Review `.gemini/antigravity-cli/settings.json`. Only colorScheme, trustedWorkspaces, useG1Credits and modelProvider are allowed. Check for malformed content, unknown keys, credit conflicts or provider overrides. Keep spending restrictions intact.|
+|workspace|Check the private `.pairtern-live` root and ancestors for instructions, agent directories, hooks and shadowed docker.exe. The actual worktree is checked separately.|
 
 ## 4. Clean linked worktree and stable private store root
 

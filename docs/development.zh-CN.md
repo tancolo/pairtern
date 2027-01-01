@@ -20,7 +20,7 @@ rustup which cargo
 
 ## 准备依赖
 
-Rust 库使用启用派生宏的 `serde` 和 `serde_json` 实现 [v1 协议](protocol.zh-CN.md)。模拟流程使用 `sha2` 计算任务输入和交付物实际字节的 SHA-256 摘要，用于检测内容变化，不能验证发送者身份。[Cargo.lock](../Cargo.lock) 固定依赖版本。首次离线构建前或锁文件变化后，在可联网的环境中执行以下命令，提前缓存依赖。
+Rust 库使用启用派生宏的 `serde` 和 `serde_json` 实现 [v1 协议](protocol.zh-CN.md)。模拟流程使用 `sha2` 计算任务输入和交付物实际字节的 SHA-256 摘要，用于检测内容变化，不能验证发送者身份。`Cargo.lock` 固定依赖版本。首次离线构建前或锁文件变化后，在可联网的环境中执行以下命令，提前缓存依赖。
 
 ```powershell
 cargo fetch --locked
@@ -158,6 +158,8 @@ PairTern 纯离线校验上述绑定关系、路径安全与变更范围、独�
 
 ## 可选单轮 AGY 工作树捕获（Windows）
 
+**兼容性门槛**　当前没有版本具备充分的审批、消费控制和事件协议证据。以下执行流程仅供参考。直接调用捕获接口也会在创建厂商进程前返回 `provider_compatibility_unverified`。
+
 `pairtern::native::capture_agy(exe, sha512, cwd, prompt, timeout_secs)` 提供显式可选的 Windows 单轮 AGY 工作树执行库接口。它与保持不变的仅提案实时 CLI（`develop` 与 `doctor`）完全隔离，不新增 CLI 参数或二进制程序，也不执行入队、自动发送通知、Git 或网络操作。
 
 ### 两阶段流程
@@ -167,7 +169,7 @@ PairTern 纯离线校验上述绑定关系、路径安全与变更范围、独�
 
 ### 宿主机职责
 
-- 预先批准并固定 `agy.exe`（绝对路径与小写 SHA-512），准备隔离且已批准的工作树 `cwd`，并在 `capture_agy` 之外执行配置档案、账号或配额策略检查（该底层接口不读取配置档案、不探测账号、不发现工作区，也不要求存在 `.git`）。
+- 调用方须事先核验配置和安全约束，固定 `agy.exe` 的绝对路径与小写 SHA-512，准备已批准的隔离工作树 `cwd`。禁止查询账号或配额、代理新增消费或绕过原生审批。安全语义未确认时停止。`capture_agy` 不读取配置、不发现工作区，也不要求存在 `.git`。
 - 在捕获后独立采集真实的 `allowed` 范围、实际 `changed` 路径以及 `required`/`checks` 退出码，并在应用或合并工作树修改前完成外部审查。
 
 ### 局限性

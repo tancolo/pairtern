@@ -10,7 +10,7 @@ This guide documents both the **Rust library API** and the **`ptern handoff` CLI
 
 ## CLI Interface (`ptern handoff`)
 
-All handoff CLI operations resolve `.pairtern/` under the current working directory (`cwd`) by default, or under an optional explicit stable private root supplied via `--store-root <DIR>` (accepted before or after the subcommand; relative paths, UNC paths, traversal, symlinks, junctions, and reparse points are rejected with exit code `2` and zero writes). Caller identity is read strictly from `CODEX_THREAD_ID` via `pairtern::trusted::OriginBinding::resolve` (with no CLI override flag and no default identity; offline `handoff pack` and `handoff doctor --print-profile` do not require `CODEX_THREAD_ID`), and every handoff subcommand emits a **single JSON object** to stdout.
+All handoff CLI operations resolve `.pairtern/` under the current working directory (`cwd`) by default, or under an optional explicit stable private root supplied via `--store-root <DIR>` (accepted before or after the subcommand; relative paths, UNC paths, traversal, symlinks, junctions, and reparse points are rejected with exit code `2` and zero writes). Caller identity is read strictly from `CODEX_THREAD_ID` via `pairtern::trusted::OriginBinding::resolve` (with no CLI override flag and no default identity). Offline `handoff pack` and `handoff doctor --print-profile` do not require `CODEX_THREAD_ID`. Plain `handoff doctor` reports local checks without a thread, but full preflight still fails. Every handoff subcommand emits a **single JSON object** to stdout.
 
 ### Subcommands
 
@@ -44,10 +44,12 @@ For `start`, real host sending remains closed and PairTern does not implement a 
 1. **Pre-start policy denial (`Preflight`)**: exits `1` with `diagnostic_code = "start_preflight_blocked"`, performs zero run writes under `.pairtern/`, and never echoes executable paths or raw diagnostics.
 2. **Post-delivery `LaunchBlocked`**: exits `1` with `diagnostic_code = "notification_rejected"` and `notification_reason_code = "launch_blocked"`, preserving `run_id`, delivery records, and the rejected `receipt.json`. Repeating `ptern handoff inspect <RUN_ID>` invokes no additional transport calls, keeps `receipt.json` bytes unchanged, emits no automatic retry instructions, and never echoes executable paths or raw diagnostics.
 
+Live dispatch is currently blocked by the compatibility check. Live examples below are for reference only. Run `ptern setup` interactively to select or update installations. See [setup and diagnostics](live.md).
+
 ### CLI Workflow Example (`ptern handoff`)
 
 ```powershell
-$env:CODEX_THREAD_ID = "11111111-2222-4333-8444-555555555555"
+# Run from the original trusted Codex session. Never set or override CODEX_THREAD_ID.
 
 # Real host sending is currently disabled by policy: this exits 1 with zero writes.
 ptern handoff start correct

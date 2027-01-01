@@ -35,27 +35,37 @@ fn trusted_path(path: &Path) -> bool {
 
 impl TrustedLaunchPolicy<'_> {
     fn verify(&self) -> Option<File> {
+        self.verify_detailed().ok()
+    }
+
+    fn verify_detailed(&self) -> Result<File, &'static str> {
         let exe = Path::new(self.executable);
         let cwd = Path::new(self.directory);
         if !trusted_path(exe)
             || !trusted_path(cwd)
             || !cwd.is_dir()
-            || exe.file_name()?.to_str()? != "codex.exe"
+            || exe.file_name().and_then(|n| n.to_str()) != Some("codex.exe")
         {
-            return None;
+            return Err("invalid_path");
         }
         self.open_pinned(exe)
     }
 
-    fn open_pinned(&self, exe: &Path) -> Option<File> {
+    fn open_pinned(&self, exe: &Path) -> Result<File, &'static str> {
         // Deny concurrent write/delete sharing through process creation.
-        let mut file = OpenOptions::new().read(true).share_mode(1).open(exe).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(exe)
+            .map_err(|_| "inaccessible")?;
+        if !file.metadata().map_err(|_| "inaccessible")?.is_file() {
+            return Err("invalid_path");
         }
         let mut hash = Sha256::new();
-        io::copy(&mut file, &mut hash).ok()?;
-        (<[u8; 32]>::from(hash.finalize()) == self.sha256).then_some(file)
+        io::copy(&mut file, &mut hash).map_err(|_| "inaccessible")?;
+        (<[u8; 32]>::from(hash.finalize()) == self.sha256)
+            .then_some(file)
+            .ok_or("digest_changed")
     }
 }
 
@@ -67,10 +77,10 @@ pub use live::{
     ContextMode, DEFAULT_VERIFIED_AGY_VERSION, LIVE_MAX_LINE_BYTES, LIVE_READ_CHUNK_BYTES, MODEL,
     STDERR_BYTE_LIMIT, STDOUT_BYTE_LIMIT, capture_agy, check_context_for_mode, develop,
     develop_bundle, develop_bundle_with_store_registration, develop_with_store_registration,
-    doctor, drain_stream_incremental, execute_proposal_monitored_with_deps,
+    doctor, doctor_report, drain_stream_incremental, execute_proposal_monitored_with_deps,
     execute_proposal_monitored_with_hooks, execute_proposal_monitored_with_on_run_created,
     inspect_profile_candidates, parse_agy_live_event, preflight_cli_args, print_profile,
-    proposal_invocation_args, proposal_settings_json, validate_profile_json,
+    proposal_invocation_args, proposal_settings_json, setup_interactive, validate_profile_json,
     worktree_invocation_args, worktree_settings_json,
 };
 pub use worktree::{run_worktree, run_worktree_with_store_registration};
@@ -183,10 +193,10 @@ mod tests {
         fs::write(&exe, b"non-executable fixture").unwrap();
         policy.executable = exe.to_str().unwrap();
         policy.directory = root.to_str().unwrap();
-        assert!(policy.open_pinned(&exe).is_none());
+        assert!(policy.open_pinned(&exe).is_err());
         assert!(policy.verify().is_none());
         policy.sha256 = Sha256::digest(b"non-executable fixture").into();
-        assert!(policy.open_pinned(&exe).is_some());
+        assert!(policy.open_pinned(&exe).is_ok());
         // A sandbox may grant access to the fixture but not its ancestors.
         let mut accessible = true;
         for path in exe.ancestors() {

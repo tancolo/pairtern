@@ -20,7 +20,7 @@ Check that the active toolchain is `1.101.0-x86_64-pc-windows-msvc` and the path
 
 ## Prepare dependencies
 
-The library uses `serde` with derive support and `serde_json` for the [v1 protocol](protocol.md). The simulation uses `sha2` to compute SHA-256 digests for the task input and the exact bytes of the delivery artifact. These checks detect content changes but do not authenticate the sender. [Cargo.lock](../Cargo.lock) pins the dependency graph. With network access, populate the cache before the first offline build or after the lockfile changes.
+The library uses `serde` with derive support and `serde_json` for the [v1 protocol](protocol.md). The simulation uses `sha2` to compute SHA-256 digests for the task input and the exact bytes of the delivery artifact. These checks detect content changes but do not authenticate the sender. `Cargo.lock` pins the dependency graph. With network access, populate the cache before the first offline build or after the lockfile changes.
 
 ```powershell
 cargo fetch --locked
@@ -158,6 +158,8 @@ PairTern verifies these bindings, path safety/scope, independent check results, 
 
 ## Opt-in one-turn AGY worktree capture (Windows)
 
+**Compatibility gate** — No release currently has sufficient evidence for approvals, spending controls and event semantics. The flow below is for reference. Direct capture also returns `provider_compatibility_unverified` before launching the provider.
+
 `pairtern::native::capture_agy(exe, sha512, cwd, prompt, timeout_secs)` provides an explicit, opt-in Windows library execution path for a single AGY worktree turn. It is strictly separate from the unchanged proposal-only live CLI (`develop` and `doctor`), adds no CLI flags or binaries, and never queues jobs, auto-sends notifications, or invokes Git or network tools.
 
 ### Two-phase workflow
@@ -167,7 +169,7 @@ PairTern verifies these bindings, path safety/scope, independent check results, 
 
 ### Host responsibilities
 
-- Pre-approve and pin `agy.exe` (absolute path and lowercase SHA-512), provision an approved isolated worktree `cwd`, and run any profile, account, or quota checks outside `capture_agy` (this low-level function performs no profile lookup, account probes, workspace discovery, or `.git` checks).
+- Verify the profile and safety controls first. Pin the absolute `agy.exe` path and lowercase SHA-512 and prepare an approved isolated worktree `cwd`. Never query accounts or quota, authorize spending on behalf of the user, or bypass native approvals. Stop if safety controls are uncertain. `capture_agy` does not load a profile, discover a workspace, or require `.git`.
 - Collect real, independent post-capture `allowed` scope, observed `changed` paths, and `required`/`checks` exit codes, and perform external human or host review before applying or merging worktree edits.
 
 ### Limitations

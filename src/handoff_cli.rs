@@ -128,6 +128,8 @@ struct HandoffCliOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     acknowledged_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    doctor: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_code: Option<&'static str>,
 }
 
@@ -155,6 +157,7 @@ impl HandoffCliOutput {
             resolution_decision: None,
             resolved_at: None,
             acknowledged_at: None,
+            doctor: None,
             diagnostic_code: None,
         }
     }
@@ -204,10 +207,12 @@ pub(crate) fn handle_handoff(args: &[&str], explicit_store_root: Option<&Path>) 
         {
             match args {
                 ["doctor"] => {
-                    let (out, code) = match pairtern::native::doctor() {
+                    let (result, details) = pairtern::native::doctor_report();
+                    let (mut out, code) = match result {
                         Ok(()) => (HandoffCliOutput::base(true, "doctor"), 0),
                         Err(code) => (HandoffCliOutput::error("doctor", code), 1),
                     };
+                    out.doctor = Some(details);
                     println!("{}", out.into_execution(code).stdout_json);
                     return ExitCode::from(code);
                 }

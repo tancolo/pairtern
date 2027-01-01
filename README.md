@@ -4,15 +4,27 @@ English · [简体中文](README.zh-CN.md)
 
 PairTern is a Windows-first tool for solo developers building a workflow where one AI assistant executes a bounded task in a linked Git worktree and another independently reviews it in the original conversation.
 
-## Windows Quickstart (M3.8-B)
+Extract the Windows ZIP to try the offline simulation. You do not need Rust or a PairTern source build.
 
-See the full [Windows live & worktree Quickstart](docs/live.md) and [Windows development guide](docs/development.md). The end-to-end live workflow follows these steps:
+**Live collaboration requires Codex and Google Antigravity CLI (agy).** PairTern invokes `agy.exe`. Having the Antigravity desktop app, Antigravity IDE, or Gemini CLI (`gemini`) alone does not establish that `agy.exe` is available. See [Google’s installation guide](https://antigravity.google/docs/getting-started/?tab=cli).
 
-1. **Developer shell & Windows build**: open a Windows x64 MSVC Developer PowerShell (`Get-Command rustc.exe, link.exe`, matching `LIB`/`INCLUDE`), verify formatting, and build debug and release with `cargo build --frozen` / `cargo build --release --frozen` (add `--config .local/offline.toml` when using a prepared offline vendor directory).
-2. **CLI & profile upgrade (account-independent)**: run `pairtern handoff doctor --print-profile` to inspect candidate paths and SHA-512/SHA-256 hashes without auto-trusting, saving `live.json`, or executing unknown programs. Independently verify installers, signatures, and `agy --version`, then save `%USERPROFILE%\.pairtern-live\live.json` with `agy`, `agy_sha512`, user-confirmed `agy_version` (existing profiles without `agy_version` default to `1.6.5`), `codex`, and `codex_sha256` (no credentials or `account_sha256`; legacy `account_sha256` is ignored). Run `pairtern handoff doctor` — it checks pins, isolation, and version only and never queries login, account, usage, quota, or available models.
-3. **Clean linked tree & stable private root**: create a clean, dedicated linked Git worktree (`git worktree add ...`) disjoint from your private store directory. Pass `--store-root <PRIVATE_DIR>` across commands (or omit it to keep the legacy `cwd` default). Trusted project `AGENTS.md`/`GEMINI.md` files work inside the linked worktree while hooks, `.gemini`/`.agent`/`.agents`, and ancestor risks are blocked; proposal mode stays minimal.
-4. **One asynchronous bounded dispatch & recovery without polling**: launch one asynchronous `pairtern --store-root <DIR> handoff worktree` turn via `Start-Process -WindowStyle Hidden -PassThru` with a UTF-8 no-BOM unique input file and private stdout/stderr logs (P0-A/P0-B: no account/login/quota/model queries, no retries, no auto-confirm, `useG1Credits: false`, conflicting payment/approval controls rejected fail-closed; Git-ignored build outputs under unchanged rules are skipped without counting as delivery while rule drift fails closed). Do not poll in a loop — wait for the fixed identifier notification on the same thread, or recover with `pending --summary` -> `pending --json` -> `handoff inspect <RUN_ID>`.
-5. **Claim once, inspect evidence or failure details, review independently, finish/ACK**: claim exclusively once (`handoff claim <RUN_ID>`), read `handoff evidence <RUN_ID>` (`pairtern.worktree.summary.v2` carries bounded redacted native facts with `independent_proof: false` and `claims_final_verification: false`; failed runs include bounded `failure_details` behind claim/evidence), inspect the worktree diff and run your own trusted build/tests, submit your decision via `handoff finish <RUN_ID>` (confirm `ack_status: "recorded"`), and integrate reviewed worktree changes separately with explicit human authorization. PairTern never merges, commits, or switches branches.
+## Try the ZIP
+
+Extract to a new writable folder. Keep `pairtern.exe` and `ptern.cmd` together and open ordinary PowerShell there.
+
+~~~powershell
+.\pairtern.exe --help
+.\pairtern.exe simulate flawed
+.\ptern.cmd pending --summary
+~~~
+
+The simulation creates `.pairtern` here. The reviewer catches the error (`rejected`), the workflow finishes (`completed`), and a fresh folder has zero pending runs.
+
+For separate storage, create a writable private folder first. Use the same root for both operations, for example `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' simulate flawed` and `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' pending --summary`.
+
+## Before live collaboration
+
+Run `.\pairtern.exe setup` and follow the [setup guide](docs/live.md) to verify and select installations. PairTern records fingerprints and the required version. Use the same command after upgrades. Check local results with `.\pairtern.exe handoff doctor`. **Live dispatch is paused because no AGY release has verified safety compatibility.** Setup grants no spending authority. Only the user may manage accounts and authorize new spending in official channels.
 
 ## Offline handoff
 
@@ -20,7 +32,7 @@ Use the CLI for a rule-based simulation. To supply your own review decision, use
 
 Try the full handoff on Windows x64 with a built-in leap-year task. A simulated worker delivers a result, an independent rule-based reviewer checks it, and PairTern saves the decision before recording an acknowledgment (ACK). The simulation runs locally without an AI account.
 
-## Try a flawed delivery
+## From source: try a flawed delivery
 
 Install [Rust and the Windows build tools](docs/development.md), then run these commands in PowerShell from the repository root. Each simulation creates a new run under `.pairtern/` in the current directory (or under `--store-root <DIR>`). To keep sample data outside the checkout, use the [temporary workspace walkthrough](docs/development.md#try-a-temporary-workspace).
 

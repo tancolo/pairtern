@@ -2,16 +2,16 @@
 
 [English](live.md) · 简体中文 · [交接核心](handoff.zh-CN.md) · [开发指南](development.zh-CN.md)
 
-本指南完整说明 Windows M3.8-B 的端到端流程：本地开发终端、无账号依赖的配置档案准备与升级、Windows 构建、干净链接 Git 工作树准备、真正的异步单次受限派发、同会话唤醒与无轮询通知恢复、独占认领、失败证据、独立复核、显式裁决与完结/ACK，以及单独授权的代码集成。纯提案模式（`handoff develop` 与 `handoff bundle`）保留在文末。
+使用 Windows ZIP 时，解压后即可按 [README](../README.zh-CN.md) 离线试用，跳过第 2 节。准备真实协作时，先核对目标项目环境，再按第 3 节检查程序和配置。
 
 ## 永久安全边界（P0-A 与 P0-B）
 
-- **P0-A（禁止账号、登录、模型与配额管理）**：PairTern 在 `doctor`、`--print-profile`、`develop`、`bundle` 与 `worktree` 全链路中绝不查询或修改登录态、身份、账号、订阅、模型可用性、配额或凭据；绝不绑定账号；仅保留兼容忽略的旧键 `account_sha256`、可执行文件哈希固定以及线程/会话绑定。
+- **P0-A（禁止账号、登录、模型与配额管理）**：PairTern 在 `setup`、`doctor`、`--print-profile`、`develop`、`bundle` 与 `worktree` 全链路中绝不查询或修改登录态、身份、账号、订阅、模型可用性、配额或凭据；绝不绑定账号；仅保留兼容忽略的旧键 `account_sha256`、可执行文件哈希固定以及线程/会话绑定。
 - **P0-B（禁止新增消费、支付确认或自动重试）**：PairTern 绝不执行、转发、请求或确认任何新增消费、升级、续费、开启 credits/超额计费、充值、提额、切换支付方式、自动切换账号或在被拒绝后自动重试。运行时强制保持 `useG1Credits: false`、`modelProvider: ""`、终端沙箱、原生审批、工具拒绝、固定 argv 且无自动确认。执行器流中任何冲突的结构化支付、审批或控制请求（即使嵌套在 `result` 或 `metadata` 内且同时带有 `status: "SUCCESS"`）均在接受成功前按失败关闭拒绝。任何账号或计费变更只能由用户本人通过官方应用或网页手动完成。
 
-## 1. 本地环境与开发者终端
+## 1. 目标项目环境
 
-请从 Windows x64 **MSVC Visual Studio 开发者 PowerShell** 启动，使 Cargo 与工作树子进程继承一致的 `rustc.exe`、`link.exe`、`LIB` 和 `INCLUDE`：
+只为目标项目准备它所需的工具链。例如，面向 Windows x64 MSVC 的 Rust 项目可在目标目录打开 Visual Studio 开发者 PowerShell，检查实际选中的工具和环境。
 
 ~~~powershell
 Get-Command rustup, rustc.exe, cargo.exe, link.exe, git.exe | Select-Object Name, Source
@@ -19,9 +19,9 @@ $env:LIB -ne $null; $env:INCLUDE -ne $null
 $env:PAIRTERN_RUSTFMT = (rustup which rustfmt)
 ~~~
 
-确认 `rust-toolchain.toml` 激活 `1.101.0-x86_64-pc-windows-msvc`，且 `link.exe` 指向 MSVC 链接器（而非 Git 自带的 Unix `link.exe`）。仅在宿主编译成功不能代替在已配置 MSVC 环境的终端中运行。
+目标项目可能选择不同的 Rust 版本。确认链接器来自 MSVC，并在启动原生宿主前准备环境。子进程只继承经筛选的环境。无需修改全局 PATH。
 
-## 2. Windows 构建
+## 2. 仅从源码构建 PairTern（Rust 1.101.0，Windows x64 MSVC）
 
 在仓库根目录同时校验调试版与发布版（如使用本地离线依赖源，请追加 `--config .local/offline.toml`）：
 
@@ -37,42 +37,52 @@ cargo test --release --frozen --no-fail-fast
 
 将构建好的 `pairtern.exe` 复制或固定到工作树之外的稳定绝对私人目录（例如 `D:\Private Tools\pairtern\pairtern.exe`），以便跨轮次安全引用同一已固定可执行文件（含空格路径亦可安全处理）。
 
-## 3. CLI 与配置档案升级（无账号依赖）
+## 3. 选择程序与升级恢复
 
-依据 **P0-A** 与 **P0-B**，PairTern 在 `doctor`、`develop`、`bundle`、`worktree` 与 `--print-profile` 全链路中**绝不查询**登录态、账号、订阅、用量、配额或可用模型。生成的配置模板**不包含任何凭据或 `account_sha256`**。
+**本版本可配置和离线体验，真实派发暂停。** 目前没有足够证据证明某个 AGY 发行版本同时满足消费限制、原生审批和事件协议要求。新旧配置都受此限制。即使版本和摘要匹配，`provider_compatibility_unverified` 仍会阻止真实任务。下文第 4 节起的真实操作仅供理解流程。
 
-运行只读候选探测，在不执行未知程序、不写盘的前提下获取候选路径与哈希：
-
-~~~powershell
-$bin = 'D:\Private Tools\pairtern\pairtern.exe'
-& $bin handoff doctor --print-profile | ConvertFrom-Json
-~~~
-
-`doctor --print-profile` 输出 `saved: false`、`trusted: false`、`executed_unknown_programs: false`。在创建或升级 `%USERPROFILE%\.pairtern-live\live.json` 前：
-
-1. 独立核验 `agy.exe`、`codex.exe` 与（可选）`git.exe` 的安装来源、数字签名与 SHA-512/SHA-256 摘要。
-2. 手动运行 `agy --version` 确认版本号，并将其与 `agy_sha512` 成对写入 `agy_version`。已有旧版 `live.json` 若未填写 `agy_version`，默认沿用已验证旧版本（`1.6.5`）。
-3. 将 `live.json` 保存在仅当前用户可控的 `%USERPROFILE%\.pairtern-live\live.json`（位于项目仓库外）：
-
-~~~json
-{
-  "agy": "C:\\path\\to\\agy.exe",
-  "agy_sha512": "<128 位小写十六进制>",
-  "agy_version": "1.6.5",
-  "codex": "C:\\path\\to\\codex.exe",
-  "codex_sha256": "<64 位小写十六进制>"
-}
-~~~
-
-也可按需成对固定 `"git"` 与 `"git_sha256"`（二者必须同时存在）。旧配置中的 `"account_sha256"` 仅兼容忽略；任意层级的重复 JSON 键、位置数组与未知字段一律严格拒绝。运行时强制禁用 AGY 自动更新、`useG1Credits: false`、`modelProvider: ""`，禁止自动确认、付费回退或自动重试。
-
-在可信 Codex 会话中运行 `doctor` 预检（需要当前会话的 `CODEX_THREAD_ID`；仅对已固定摘要的 `agy.exe` 执行 `agy --version`，不查账号或配额）：
+真实协作需要 Codex 和 **Google Antigravity CLI (agy)**。桌面应用、IDE 或 Gemini CLI 不能替代 `agy.exe`。缺少时参阅 [Google 官方安装指南](https://antigravity.google/docs/getting-started/?tab=cli)。在项目外的私人目录解压 ZIP，打开普通交互式 PowerShell。
 
 ~~~powershell
-$bin = 'D:\Private Tools\pairtern\pairtern.exe'
-& $bin handoff doctor
-if ($LASTEXITCODE -ne 0) { throw "Preflight failed" }
+$bin = (Resolve-Path .\pairtern.exe).Path
+& $bin setup
 ~~~
+
+1. 核对安装来源、用途和完整路径。预览可单独运行 `& $bin handoff doctor --print-profile`，不执行候选、不写配置。模板只填已匹配的记录。输出包含本机路径和指纹，请勿公开。
+2. 多项时输入所选编号。只有一个新候选也需要确认。确认是你信任的程序后，由你本人输入 `SAVE`。回车取消。禁止管道、重定向或静默确认。终端交互无法防止同权限进程模拟输入。
+3. PairTern 自动计算 AGY SHA-512 和 Codex SHA-256。首次选择、更换 AGY、补齐旧版缺失的版本，或明确指定 `--agy` 时，确认后只运行一次所选程序的 `--version`。不执行 Codex。无需复制摘要、手查版本或编辑 JSON。
+
+**找不到安装时**，确认文件确实存在。程序检查已有记录、筛选后的 PATH、`%LOCALAPPDATA%\agy\bin` 和有限安装目录。Codex 的当前宿主入口优先展示，不能覆盖有效记录。相同路径合并来源。当前目录里的同名文件、Git 工作树及重解析路径不作为新安装来源。自定义安装可用一个或两个参数直接定位，路径须为可信绝对路径。例如将下方示例替换为实际位置。
+
+~~~powershell
+& $bin setup --agy 'D:\CLI Tools\agy.exe' --codex 'D:\CLI Tools\codex.exe'
+~~~
+
+**升级后**，重新运行 `setup`。未变的有效配置不需确认。仅更换 Codex 时保留已记录的 AGY 版本。原位置消失时选择新位置，宿主与有效记录冲突时明确指定 `--codex` 才能改选。仅版本记录异常时可用 `--agy` 重新采集。若遇上下文冲突，先按下表核查，不要清空个人设置。
+
+配置保存在用户私有目录 `%USERPROFILE%\.pairtern-live\live.json`，依赖 Windows 用户目录的访问权限。保存前复核程序和配置，使用同目录临时文件及原子替换。失败时保留原记录。若发现并发改动，请先核对最新配置。旧版省略版本的诊断兼容值为 `1.6.5`，新配置不采用该默认值。重写时保留可选 Git 固定值，忽略并移除旧账户字段。程序指纹用于发现变化，不能证明首次来源或抵御可同时改写配置与程序的同权限主体。
+
+### 如何读诊断
+
+普通 PowerShell 即可运行。先看各项结果，再判断预检是否通过。
+
+~~~powershell
+$result = & $bin handoff doctor | ConvertFrom-Json
+$result.doctor.checks | ConvertTo-Json -Depth 4
+if ($LASTEXITCODE -ne 0 -or $result.ok -ne $true) { throw "Preflight blocked" }
+~~~
+
+- `doctor.local_ready` 仅表示本地环境、配置、程序固定和上下文通过静态检查。各项状态为 `pass`、`warning`、`fail` 或 `not_checked`。旧配置省略版本会给出警告。
+- 无线程时仍返回本地结果，顶层 `ok=false`、`diagnostic_code=environment_missing`，退出码 1。请回到原可信 Codex 会话，切勿手填 `CODEX_THREAD_ID`。仅当线程及前置检查通过，才对固定程序执行一次 `--version`。
+- `doctor.preflight_ok` 与顶层 `ok` 对应。成功仅表示本次预检通过。它不能证明目标工作树、远端队列、模型或消费条件可用。若版本的消费限制、审批或事件协议未经确认，请停止，不要派发。
+
+|检查项|处理方式|
+|---|---|
+|profile|检查私人配置是否存在、能否读取、是否超过 8192 字节，核对 JSON 格式及摘要。|
+|codex、agy、version|区分路径消失、无法访问、路径不合法、摘要变化及版本不符。先核对位置、权限和来源，不自动接受新文件。|
+|instructions、hooks|分别检查 `.gemini` 与其 config 下的全局指令，以及 config 或 antigravity-cli 下的 hooks.json。不要清空个人目录。|
+|settings|检查 `.gemini/antigravity-cli/settings.json`。仅允许 colorScheme、trustedWorkspaces、useG1Credits 和 modelProvider。分项原因区分格式错误、未知键、积分及提供者冲突。不得放宽消费限制。|
+|workspace|检查私人根 `.pairtern-live` 及其祖先中的指令、代理目录、钩子和同名 docker.exe。实际工作树另行检查。|
 
 ## 4. 准备干净链接工作树与稳定私人存储根目录
 
