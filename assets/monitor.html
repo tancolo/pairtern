@@ -2,53 +2,83 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PairTern 本地只读看板</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PairTern 本地看板</title>
 <style>
-:root {
-  --bg: #f3f5f8;
-  --surface: #ffffff;
-  --surface-subtle: #f8fafc;
-  --border: #dde3ec;
-  --border-strong: #c5cfde;
-  --text: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #64748b;
-  --accent: #1d4ed8;
-  --accent-soft: #eff6ff;
-  --accent-border: #bfdbfe;
-  --ok: #15803d;
-  --ok-soft: #f0fdf4;
-  --ok-border: #bbf7d0;
-  --warn: #b45309;
-  --warn-soft: #fffbeb;
-  --warn-border: #fde68a;
-  --danger: #b91c1c;
-  --danger-soft: #fef2f2;
-  --danger-border: #fecaca;
-  --neutral-soft: #f1f5f9;
-  --neutral-border: #cbd5e1;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
-  --radius: 10px;
-  --radius-sm: 6px;
-  --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
-}
-
 * {
   box-sizing: border-box;
 }
 
-html, body {
+:root {
+  --ink: #142b44;
+  --muted: #586f86;
+  --line: #dce4ed;
+  --blue: #185fd6;
+  --green: #00826d;
+  --accent: #155dcd;
+  --tint: #155dcd14;
+  --nav-h: clamp(52px, 7.8vh, 64px);
+  --pick-h: 42px;
+  --foot-h: 34px;
+  --panel-min: 224px;
+  --gap: clamp(9px, 1.55vh, 14px);
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+  font: 14px/1.5 var(--font-sans);
+  color: var(--ink);
+  background: #eff3f8;
+  font-variant-numeric: tabular-nums;
+}
+
+body, h1, h2, h3, p, pre {
   margin: 0;
+}
+
+button, select {
+  font: inherit;
+  cursor: pointer;
+  color: inherit;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  background: none;
   padding: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
+  color: var(--blue);
+  font-weight: 600;
+  border-radius: 7px;
+}
+
+button:disabled {
+  cursor: default;
+  color: #758699;
+  font-weight: 400;
+}
+
+button:hover:not(:disabled) {
+  background: #e4eeff;
+}
+
+button:focus-visible,
+select:focus-visible {
+  outline: 3px solid #6aa7fe;
+  outline-offset: 2px;
+}
+
+svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+  vertical-align: middle;
 }
 
 .hidden {
@@ -56,278 +86,268 @@ html, body {
 }
 
 .app-shell {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
 }
 
-/* Top Bar */
-.topbar {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  box-shadow: var(--shadow-sm);
-  padding: 12px 20px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 18px;
-  position: sticky;
-  top: 0;
-  z-index: 20;
+.theme-running {
+  --accent: #155dcd;
+  --tint: #155dcd14;
 }
 
-.topbar-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 14px;
-  min-width: 0;
+.theme-warn {
+  --accent: #a85b00;
+  --tint: #a85b0014;
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 700;
-  font-size: 16px;
-  color: var(--text);
-  letter-spacing: -0.01em;
+.theme-ok {
+  --accent: #00836d;
+  --tint: #00836d14;
 }
 
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: var(--accent);
+.theme-danger {
+  --accent: #b53b3f;
+  --tint: #b53b3f14;
+}
+
+.theme-neutral {
+  --accent: #475f78;
+  --tint: #475f7814;
+}
+
+/* Top bar */
+header {
+  background: #102942;
   color: #ffffff;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.actor-pair-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: #1e3a8a;
-  font-size: 12.5px;
-  font-weight: 600;
-  max-width: 100%;
-}
-
-.topbar-middle {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1 1 240px;
-}
-
-.root-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  color: var(--text-secondary);
-  font-size: 12px;
-  max-width: 100%;
-  overflow: hidden;
-}
-
-.root-path-text {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 340px;
-}
-
-.store-select {
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  padding: 5px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  max-width: 320px;
-}
-
-.topbar-right {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 10px;
-}
-
-.readonly-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: var(--neutral-soft);
-  border: 1px solid var(--neutral-border);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.refresh-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
-}
-
-.refresh-status.live {
-  background: var(--ok-soft);
-  border-color: var(--ok-border);
-  color: var(--ok);
-}
-
-.refresh-status.paused {
-  background: var(--warn-soft);
-  border-color: var(--warn-border);
-  color: var(--warn);
-}
-
-.refresh-status.disconnected {
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
-  color: var(--danger);
-}
-
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: currentColor;
   flex-shrink: 0;
 }
 
-.btn {
-  appearance: none;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: var(--radius-sm);
-  padding: 5px 11px;
-  font-size: 12.5px;
-  font-family: var(--font-sans);
+.container-w,
+nav,
+.workspace-main,
+.banners {
+  width: min(100%, 1180px);
+  margin-inline: auto;
+  padding-inline: clamp(14px, 2.35vw, 34px);
+}
+
+nav,
+.row,
+.work-footer,
+.actions,
+.brand,
+.pair,
+.clock,
+.meta,
+.timeline li,
+.doc {
+  display: flex;
+  align-items: center;
+}
+
+nav {
+  height: var(--nav-h);
+  gap: 16px;
+}
+
+.brand {
+  gap: 9px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.brand svg {
+  width: 28px;
+  height: 28px;
+}
+
+.pair {
+  border-left: 1px solid #496077;
+  padding-left: 16px;
+  gap: 10px;
+  font-size: 15px;
   font-weight: 600;
-  cursor: pointer;
+  letter-spacing: 0.2px;
+  min-width: 0;
+  overflow: hidden;
 }
 
-.btn:hover {
-  background: var(--surface-subtle);
-  border-color: var(--accent);
+.pair-actor {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
 }
 
-.btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
+.pair svg {
+  color: #6fddd2;
+  width: 20px;
+  height: 20px;
+}
+
+.root-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.root-chip {
+  font-size: 12px;
+  color: #cfe0f0;
+  border: 1px solid #415d78;
+  background: #173654;
+  border-radius: 6px;
+  padding: 2px 9px;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.root-select {
+  font-size: 12px;
+  color: #eaf3fb;
+  background: #173654;
+  border: 1px solid #48647e;
+  border-radius: 6px;
+  padding: 3px 8px;
+  max-width: 210px;
+}
+
+.root-select option {
+  background: #102942;
   color: #ffffff;
 }
 
-.btn-primary:hover {
-  background: #1e40af;
+.clock {
+  margin-left: auto;
+  gap: 8px;
+  color: #c6d7e7;
+  font-size: 13px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.btn-active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
+.clock strong {
+  color: #ffffff;
+  font-size: 16px;
+  letter-spacing: 0.5px;
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4ce2c4;
+  flex: none;
+}
+
+.live-dot.paused {
+  background: #f5b942;
+}
+
+.live-dot.disconnected {
+  background: #ff6b72;
+}
+
+.mode-tag {
+  font-size: 12px;
+  border: 1px solid #48647e;
+  color: #d6e6f5;
+  background: #183a5a;
+  border-radius: 5px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mode-tag.tag-warn {
+  border-color: #d99b38;
+  color: #ffe7b8;
+  background: #473212;
+}
+
+.mode-tag.tag-danger {
+  border-color: #e06d72;
+  color: #ffd9dc;
+  background: #551f24;
 }
 
 /* Global Banners */
 .banners {
-  padding: 10px 20px 0;
+  padding-top: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .banner {
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  font-size: 13px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  line-height: 1.45;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px 10px;
 }
 
 .banner-danger {
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
-  color: #7f1d1d;
+  background: #fef2f2;
+  border-color: #f6bcbc;
+  color: #8b1e23;
 }
 
 .banner-warn {
-  background: var(--warn-soft);
-  border-color: var(--warn-border);
-  color: #78350f;
+  background: #fffbeb;
+  border-color: #f5d68a;
+  color: #7c4708;
 }
 
 .banner-info {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: #1e3a8a;
+  background: #eff6ff;
+  border-color: #bfd7fb;
+  color: #1c3f80;
 }
 
 .stale-overlay-dim {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 
-/* Store Picker / Empty Center Card */
-.center-panel {
-  max-width: 760px;
-  width: calc(100% - 40px);
-  margin: 28px auto;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-md);
-  padding: 24px;
+/* Store Picker */
+.picker-panel {
+  width: min(760px, calc(100% - 28px));
+  margin: 24px auto;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 2px 8px #1029420d;
+  padding: 22px 24px;
 }
 
-.center-title {
-  margin: 0 0 8px;
+.picker-title {
   font-size: 18px;
   font-weight: 700;
+  margin-bottom: 8px;
 }
 
-.center-desc {
-  margin: 0 0 16px;
-  color: var(--text-secondary);
+.picker-desc {
+  color: var(--muted);
   font-size: 13.5px;
+  margin-bottom: 14px;
 }
 
 .store-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-top: 14px;
 }
 
 .store-card {
@@ -335,11 +355,11 @@ html, body {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 14px;
   padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #f8fafc;
 }
 
 .store-card-info {
@@ -350,441 +370,702 @@ html, body {
 .store-card-label {
   font-weight: 700;
   font-size: 14px;
-  color: var(--text);
 }
 
 .store-card-path {
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--text-secondary);
+  color: #354c63;
   word-break: break-all;
 }
 
 .store-card-meta {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--muted);
   margin-top: 2px;
 }
 
-/* Main Dashboard Workspace */
-.workspace {
+.picker-btn {
+  padding: 7px 14px;
+  background: var(--blue);
+  color: #ffffff;
+  font-size: 13px;
+}
+
+.picker-btn:hover:not(:disabled) {
+  background: #124fb6;
+}
+
+/* Main compact workspace */
+.workspace-main {
   flex: 1;
+  min-height: 0;
   display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
-  gap: 16px;
-  padding: 16px 20px 24px;
-  align-items: start;
+  grid-template-rows: var(--pick-h) auto auto minmax(var(--panel-min), 1fr) var(--foot-h);
+  padding-block: var(--gap);
+  gap: var(--gap);
 }
 
-/* Left Sidebar: Run Selector */
-.sidebar {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-sm);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100vh - 110px);
+.box,
+.choose {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 2px 4px #21395306;
 }
 
-.sidebar-header {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.sidebar-title-row {
+/* Task dropdown */
+.choose {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.sidebar-title {
-  font-weight: 700;
-  font-size: 14px;
-}
-
-.sidebar-counts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.count-chip {
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--text-secondary);
+  gap: 11px;
+  padding: 0 15px;
+  border-radius: 9px;
   font-weight: 600;
+  min-width: 0;
 }
 
-.run-list {
-  overflow-y: auto;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.choose:hover {
+  border-color: #80a8e3;
 }
 
-.run-item {
+.choose svg {
+  color: var(--muted);
+}
+
+.choose select {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  text-align: left;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 10px 11px;
-  cursor: pointer;
-  font-family: var(--font-sans);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  height: 100%;
+  opacity: 0;
 }
 
-.run-item:hover {
-  background: var(--surface-subtle);
-  border-color: var(--border-strong);
+.choose:focus-within {
+  outline: 2px solid #72a9f5;
 }
 
-.run-item.selected {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  box-shadow: inset 3px 0 0 var(--accent);
+.choose-cap {
+  color: var(--muted);
+  font-size: 13px;
+  border-right: 1px solid var(--line);
+  padding-right: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.run-item-top {
+.choose-label {
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.choose time {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Hero card */
+.hero {
+  padding: clamp(12px, 2.1vh, 22px) 22px;
+  min-width: 0;
+}
+
+.row {
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.status-wrap {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
-.run-id-mono {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--text);
+h1 {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  font-size: clamp(20px, 3.1vh, 28px);
+  letter-spacing: 0.2px;
+  line-height: 1.25;
+  color: var(--accent);
+  min-width: 0;
+}
+
+.symbol {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--tint);
+  flex-shrink: 0;
+}
+
+.symbol svg {
+  width: 21px;
+  height: 21px;
+  stroke-width: 2.3;
+}
+
+.status-chip {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--accent);
+  border: 1px solid #d5e0ec;
+  white-space: nowrap;
+}
+
+.model {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: #30517a;
+  font-weight: 600;
+  min-width: 0;
+  max-width: 44%;
+  flex-shrink: 0;
+}
+
+.model svg {
+  color: #286aea;
+}
+
+.model small {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.model-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.run-item-meta {
-  font-size: 11.5px;
-  color: var(--text-muted);
+.brief {
+  margin-top: 7px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
-/* Status Badges (Color + Text always paired) */
-.badge {
+.brief span {
+  color: var(--muted);
+  flex: none;
+  font-size: 13.5px;
+}
+
+.brief b {
+  font-weight: 500;
+  font-size: 14.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* 5-stage progress track */
+.track {
+  display: flex;
+  align-items: center;
+  margin-top: clamp(12px, 2.2vh, 22px);
+  gap: 10px;
+}
+
+.step {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  color: #738497;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.step i {
+  font: 600 12px var(--font-sans);
+  border: 1px solid #cbd7e3;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  font-style: normal;
+  flex-shrink: 0;
+}
+
+.step svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 2.6;
+}
+
+.track em {
+  height: 2px;
+  background: #dfe6ee;
+  flex: 1;
+  min-width: 8px;
+}
+
+.track em.on {
+  background: #74c6b9;
+}
+
+.step.done {
+  color: var(--green);
+}
+
+.step.done i {
+  border-color: #d2f1eb;
+  background: #dcf6ef;
+}
+
+.step.now {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.step.now i {
+  background: var(--accent);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 0 0 4px var(--tint);
+}
+
+/* 4 Stats bar */
+.stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-block: clamp(9px, 1.6vh, 17px);
+}
+
+.stat {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: clamp(12px, 2vw, 26px) 10px;
+  min-width: 0;
+}
+
+.stat + .stat {
+  border-left: 1px solid var(--line);
+}
+
+.stat > svg {
+  color: #53759a;
+  width: 21px;
+  height: 21px;
+}
+
+.stat-body {
+  min-width: 0;
+}
+
+.stat span {
+  display: block;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.stat b {
+  display: block;
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat small {
+  font-size: 12.5px;
+  font-weight: 500;
+  margin: 0 3px;
+}
+
+/* Dual Panels */
+.panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1.07fr) minmax(0, 1fr);
+  gap: var(--gap);
+  min-height: 0;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  padding: 0 18px 8px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.panel .row {
+  height: clamp(38px, 6.2vh, 52px);
+  border-bottom: 1px solid #e7edf3;
+  flex-shrink: 0;
+}
+
+h2 {
+  font-size: 15.5px;
+  letter-spacing: 0.3px;
+}
+
+.link-btn {
+  font-size: 13px;
+  padding: 4px 7px;
+  gap: 3px;
+}
+
+.link-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.small {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.timeline {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 0;
+  display: grid;
+  grid-template-rows: repeat(6, minmax(0, 1fr));
+  flex: 1;
+  min-height: 0;
+}
+
+.timeline li {
+  gap: 11px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.timeline li time {
+  color: var(--muted);
+  font-size: 12.5px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.timeline li i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #b3c3d6;
+  flex: none;
+}
+
+.timeline li.latest-item i {
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--tint);
+}
+
+.timeline li.latest-item {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.timeline li.latest-item time {
+  color: inherit;
+}
+
+.timeline li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.timeline-empty {
+  grid-row: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 12px;
+}
+
+.docs {
+  flex: 1;
+  display: grid;
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  min-height: 0;
+}
+
+.doc {
+  gap: 10px;
+  min-width: 0;
+}
+
+.doc + .doc {
+  border-top: 1px solid #edf1f5;
+}
+
+.doc > svg {
+  color: #547ba6;
+}
+
+.doc-title {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.doc small {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.doc button {
+  font-size: 13px;
+  padding: 4px 11px;
+  margin-left: auto;
+  background: #edf4ff;
+  min-width: 82px;
+  flex-shrink: 0;
+}
+
+.doc button:disabled {
+  background: #f4f7fa;
+  color: #708295;
+}
+
+/* Footer */
+.work-footer {
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 13px;
+  gap: 10px;
+}
+
+.work-footer button {
+  padding: 5px 11px;
+  color: #466079;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.work-footer button svg {
+  width: 15px;
+  height: 15px;
+}
+
+.meta {
+  gap: 10px;
+  min-width: 0;
+}
+
+.footer-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.primary-btn {
+  background: #185fd6;
+  color: #ffffff !important;
+  min-width: 108px;
+}
+
+.primary-btn:hover:not(:disabled) {
+  background: #124fb6;
+}
+
+.outline-btn {
+  border: 1px solid #d5dfe9;
+  background: #ffffff;
+}
+
+.outline-btn[aria-pressed="true"] {
+  color: #116b61;
+  border-color: #9dd5cc;
+  background: #f1fbf9;
+}
+
+/* Accessible Modal Dialog */
+dialog {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0;
+  width: min(680px, 94vw);
+  max-height: 86vh;
+  box-shadow: 0 20px 80px #081c3b40;
+  color: var(--ink);
+  overflow: hidden;
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog::backdrop {
+  background: #0c213d66;
+}
+
+.dialog-head {
+  padding: 14px 20px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.dialog-head button {
+  padding: 6px;
+  color: #36516a;
+}
+
+.dialog-context {
+  padding: 10px 20px;
+  background: #f7f9fc;
+  border-bottom: 1px solid #e7edf3;
+  font-size: 12.5px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  flex-shrink: 0;
+}
+
+.dlg-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 700;
-  border: 1px solid transparent;
-  white-space: nowrap;
+  border: 1px solid #cbd7e3;
+  background: #edf3f9;
+  color: #24405c;
 }
 
-.badge-lg {
+.dlg-badge.ok {
+  background: #e6f7f3;
+  border-color: #9cdac9;
+  color: #0b6958;
+}
+
+.dlg-badge.warn {
+  background: #fff6e5;
+  border-color: #f1ce88;
+  color: #8c4d00;
+}
+
+.dlg-badge.danger {
+  background: #fdeeee;
+  border-color: #f2b4b7;
+  color: #98282c;
+}
+
+.dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 22px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.detail-notice {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f7f9fc;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+
+.detail-notice.warn {
+  background: #fffbeb;
+  border-color: #f5d68a;
+  color: #7c4708;
+}
+
+.detail-notice.danger {
+  background: #fef2f2;
+  border-color: #f6bcbc;
+  color: #8b1e23;
+}
+
+.detail-notice.info {
+  background: #eff6ff;
+  border-color: #bfd7fb;
+  color: #1c3f80;
+}
+
+.detail-retry-btn {
   padding: 5px 12px;
   font-size: 13px;
-}
-
-.tone-running {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
-}
-
-.tone-silent {
-  background: #fffbeb;
-  border-color: #fcd34d;
-  color: #92400e;
-}
-
-.tone-warn {
-  background: #fff7ed;
-  border-color: #fdba74;
-  color: #9a3412;
-}
-
-.tone-ok {
-  background: #f0fdf4;
-  border-color: #86efac;
-  color: #166534;
-}
-
-.tone-danger {
-  background: #fef2f2;
-  border-color: #fca5a5;
-  color: #991b1b;
-}
-
-.tone-neutral {
-  background: #f1f5f9;
-  border-color: #cbd5e1;
-  color: #334155;
-}
-
-/* Main Detail Panel */
-.detail-col {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-sm);
-  padding: 16px 18px;
-}
-
-.hero-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  border: 1px solid #d5dfe9;
+  background: #ffffff;
+  color: var(--blue);
   margin-bottom: 12px;
 }
 
-.hero-title-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
+.detail-retry-btn:hover:not(:disabled) {
+  background: #e4eeff;
 }
 
-.hero-run-id {
-  font-family: var(--font-mono);
-  font-size: 17px;
-  font-weight: 700;
-  color: var(--text);
-  word-break: break-all;
-}
-
-.hero-subline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-
-.next-actor-box {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 12px;
-  text-align: right;
-  min-width: 170px;
-}
-
-.next-actor-caption {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.next-actor-value {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.status-note {
-  margin: 0 0 12px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 12px;
-}
-
-.callout-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-/* 4-Stage Stepper */
-.stepper {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.step-box {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 10px 11px;
-  background: var(--surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.step-box.step-done {
-  background: var(--ok-soft);
-  border-color: var(--ok-border);
-}
-
-.step-box.step-active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-}
-
-.step-box.step-warn {
-  background: var(--warn-soft);
-  border-color: var(--warn-border);
-}
-
-.step-box.step-danger {
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
-}
-
-.step-name {
-  font-weight: 700;
-  font-size: 13px;
-  color: var(--text);
-}
-
-.step-state {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-weight: 600;
-}
-
-.step-time {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  word-break: break-all;
-}
-
-/* Metrics Row */
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.metric-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-sm);
+.detail-pre {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 8px;
   padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
+  margin-bottom: 14px;
 }
 
-.metric-label {
-  font-size: 12px;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.metric-value {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-  word-break: break-word;
-}
-
-.metric-sub {
-  font-size: 12px;
-  color: var(--text-secondary);
-  word-break: break-word;
-}
-
-/* Two-column Split: Provisional vs Formal */
-.split-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-.panel-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 10px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--border);
-}
-
-.panel-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.event-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.event-row {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
-  background: var(--surface-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.event-row-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.event-time {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.event-summary {
+.detail-section-title {
   font-size: 13px;
-  color: var(--text);
-  word-break: break-word;
+  font-weight: 700;
+  color: #2d4763;
+  margin: 12px 0 6px;
 }
 
-.kv-list {
+.kv-grid {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .kv-row {
@@ -793,155 +1074,470 @@ html, body {
   justify-content: space-between;
   gap: 4px 12px;
   padding-bottom: 6px;
-  border-bottom: 1px dashed var(--border);
+  border-bottom: 1px dashed #e2e9f0;
   font-size: 13px;
 }
 
 .kv-row:last-child {
-  border-bottom: none;
+  border-bottom: 0;
   padding-bottom: 0;
 }
 
-.kv-key {
-  color: var(--text-muted);
+.kv-k {
+  color: var(--muted);
   font-weight: 600;
+  flex-shrink: 0;
 }
 
-.kv-val {
-  color: var(--text);
-  font-weight: 600;
+.kv-v {
+  color: var(--ink);
+  font-weight: 500;
   text-align: right;
+  overflow-wrap: anywhere;
   word-break: break-word;
+  max-width: 100%;
 }
 
-.mono-list {
-  margin: 8px 0 0;
-  padding: 0;
+.file-list,
+.log-list {
   list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
-.mono-list-item {
+.file-item,
+.log-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid #e3eaf2;
+  border-radius: 7px;
+  background: #f8fafc;
+  font-size: 12.5px;
+}
+
+.file-path {
   font-family: var(--font-mono);
-  font-size: 12px;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  color: var(--text-secondary);
+  overflow-wrap: anywhere;
   word-break: break-all;
 }
 
-.section-subhead {
-  margin: 14px 0 6px;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text-secondary);
+.file-kind {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eaf1f8;
+  color: #2f4b69;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.empty-hint {
-  padding: 16px 12px;
-  text-align: center;
-  color: var(--text-muted);
-  font-size: 13px;
-  background: var(--surface-subtle);
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
-}
-
-.footer {
-  padding: 10px 20px 16px;
-  text-align: center;
+.log-time {
+  font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--text-muted);
-  border-top: 1px solid var(--border);
-  background: var(--surface);
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-/* Responsive */
-@media (max-width: 1120px) {
-  .metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+.log-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Responsive: compact 1014x607 desktop */
+@media (max-height: 690px) {
+  :root {
+    --nav-h: 50px;
+    --pick-h: 38px;
+    --foot-h: 32px;
+    --panel-min: 205px;
+    --gap: 8px;
   }
-  .split-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .hero {
+    padding: 10px 18px;
+  }
+  .track {
+    margin-top: 10px;
+  }
+  .stats {
+    padding-block: 7px;
+  }
+  .stat b {
+    font-size: 18px;
+  }
+  .panel .row {
+    height: 36px;
+  }
+  .panel {
+    padding-bottom: 5px;
+  }
+  .doc button {
+    padding-block: 3px;
   }
 }
 
-@media (max-width: 820px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 12px;
+/* Responsive: mid-width (<=860px, e.g. 774x507) */
+@media (max-width: 860px) {
+  .track {
+    gap: 6px;
   }
-  .sidebar {
-    max-height: 300px;
+  .stat > svg,
+  .model small,
+  .choose-cap,
+  .clock span,
+  .footer-note {
+    display: none;
   }
-  .stepper {
+  .panel {
+    padding-inline: 12px;
+  }
+  .pair {
+    padding-left: 11px;
+    gap: 6px;
+    font-size: 14px;
+  }
+  .pair-actor {
+    max-width: 105px;
+  }
+  nav {
+    gap: 10px;
+  }
+  .doc {
+    gap: 6px;
+  }
+  .doc small {
+    font-size: 11.5px;
+  }
+  .root-chip,
+  .root-select {
+    max-width: 145px;
+  }
+}
+
+/* Responsive: short desktop window (e.g. 774x507) */
+@media (min-width: 711px) and (max-height: 598px) {
+  :root {
+    --nav-h: 44px;
+    --pick-h: 34px;
+    --foot-h: 30px;
+    --panel-min: 188px;
+    --gap: 6px;
+  }
+  .brand {
+    font-size: 16px;
+  }
+  .brand svg {
+    width: 24px;
+    height: 24px;
+  }
+  .hero {
+    padding: 8px 15px;
+  }
+  .symbol {
+    height: 26px;
+    width: 26px;
+  }
+  .symbol svg {
+    width: 17px;
+    height: 17px;
+  }
+  h1 {
+    font-size: 19px;
+  }
+  .brief {
+    margin-top: 4px;
+  }
+  .brief b {
+    font-size: 13.5px;
+  }
+  .track {
+    margin-top: 6px;
+  }
+  .step {
+    font-size: 12px;
+  }
+  .step i {
+    height: 19px;
+    width: 19px;
+    font-size: 11px;
+  }
+  .stats {
+    padding-block: 5px;
+  }
+  .stat b {
+    font-size: 16.5px;
+  }
+  .stat span {
+    font-size: 11.5px;
+  }
+  .panel .row {
+    height: 30px;
+  }
+  .panel {
+    padding-bottom: 4px;
+  }
+  h2 {
+    font-size: 14.5px;
+  }
+  .timeline {
+    margin-top: 2px;
+  }
+  .timeline li {
+    font-size: 12.5px;
+  }
+  .doc button,
+  .work-footer button {
+    padding-block: 2px;
+    font-size: 12.5px;
+  }
+}
+
+/* Narrow screen: vertical stack, zero clipping */
+@media (max-width: 710px) {
+  nav {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    padding-block: 7px;
+    gap: 6px 10px;
+  }
+  .workspace-main {
+    min-height: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .panels {
+    grid-template-columns: 1fr;
+  }
+  .choose {
+    height: 42px;
+  }
+  .choose time,
+  .clock span,
+  .step i,
+  .symbol {
+    display: none;
+  }
+  .hero {
+    padding: 13px 14px;
+  }
+  .hero .row,
+  .work-footer {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .model {
+    max-width: 100%;
+  }
+  .brief {
+    align-items: flex-start;
+  }
+  .brief b {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 9px;
   }
-  .topbar {
-    padding: 10px 12px;
+  .stat:nth-child(3) {
+    border-left: 0;
   }
-  .banners {
-    padding: 10px 12px 0;
+  .panel {
+    min-height: 230px;
+  }
+  .actions {
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-size: 15.5px;
+  }
+  .brand svg {
+    width: 22px;
+    height: 22px;
+  }
+  .pair {
+    font-size: 13px;
+    padding-left: 8px;
+  }
+  .clock strong {
+    font-size: 14px;
+  }
+  .step {
+    font-size: 12px;
+  }
+  .track {
+    gap: 4px;
+    flex-wrap: wrap;
   }
 }
 </style>
 </head>
 <body>
-<div class="app-shell">
-  <header class="topbar">
-    <div class="topbar-left">
+<div id="iconBank" class="hidden" aria-hidden="true">
+  <svg data-ic="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h18m-6-6 6 6-6 6"/></svg>
+  <svg data-ic="right" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+  <svg data-ic="down" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+  <svg data-ic="close" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+  <svg data-ic="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>
+  <svg data-ic="layers" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+  <svg data-ic="spark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2Q13 11 22 12Q13 13 12 22Q11 13 2 12Q11 11 12 2Z"/></svg>
+  <svg data-ic="play" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9v6m6-10v14m6-11v8"/></svg>
+  <svg data-ic="clock" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2"/></svg>
+  <svg data-ic="timer" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a8 8 0 1 1-16 0 8 8 0 1 1 16 0M9 2h6M12 10v4l3-2m3-4 2-2"/></svg>
+  <svg data-ic="steps" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20v-5m5 5V9m6 11V5m5 15V2"/></svg>
+  <svg data-ic="pulse" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>
+  <svg data-ic="file" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H5V3zM14 3v6h5M9 13h6M9 17h4"/></svg>
+  <svg data-ic="box" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M8 4l9 5"/></svg>
+  <svg data-ic="code" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>
+  <svg data-ic="review" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9zM8 14l3 3 5-6"/></svg>
+  <svg data-ic="follow" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M12 1v5m0 12v5M1 12h5m12 0h5M11 12h2"/></svg>
+  <svg data-ic="refresh" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/></svg>
+  <svg data-ic="warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v9M12 18v1"/></svg>
+</div>
+
+<div id="appShell" class="app-shell theme-neutral">
+  <header>
+    <nav>
       <div class="brand">
-        <span class="brand-mark">PT</span>
+        <svg viewBox="0 0 32 32" stroke="none" aria-hidden="true">
+          <path fill="#57dfc2" stroke="none" d="M1 5h19L9 16v11H1z"/>
+          <path fill="#79acff" stroke="none" d="M31 27H12l11-11V5h8z"/>
+        </svg>
         <span>PairTern 本地看板</span>
       </div>
-      <div id="actorPairPill" class="actor-pair-pill">主控与执行端：待观测</div>
-    </div>
-
-    <div class="topbar-middle">
-      <div class="root-badge">
-        <span id="bindingModeLabel">存储根</span>
-        <span id="activeRootPath" class="root-path-text">加载中...</span>
+      <div id="actorPair" class="pair"></div>
+      <div class="root-ctrl">
+        <span id="rootBadge" class="root-chip hidden"></span>
+        <select id="storeSelector" class="root-select hidden" aria-label="切换已知存储根"></select>
       </div>
-      <select id="storeSelector" class="store-select hidden" aria-label="选择已知存储根"></select>
-    </div>
-
-    <div class="topbar-right">
-      <span class="readonly-tag">纯本地只读 · 零 AI 轮询</span>
-      <span id="refreshStatus" class="refresh-status">
-        <span class="status-dot"></span>
-        <span id="refreshStatusText">初始化中</span>
-      </span>
-      <button id="refreshNowBtn" type="button" class="btn">立即刷新</button>
-    </div>
+      <div class="clock">
+        <i id="liveDot" class="live-dot"></i>
+        <span>本地时间</span>
+        <strong id="clock">--:--:--</strong>
+      </div>
+      <span id="modeTag" class="mode-tag hidden"></span>
+    </nav>
   </header>
 
   <section id="banners" class="banners hidden" aria-live="polite"></section>
 
-  <main id="storePickerView" class="center-panel hidden"></main>
+  <main id="storePickerView" class="picker-panel hidden"></main>
 
-  <main id="workspaceView" class="workspace hidden">
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <div class="sidebar-title-row">
-          <span class="sidebar-title">任务选择器（最近 50 条）</span>
-          <button id="followLatestBtn" type="button" class="btn btn-active">跟随最新：开</button>
+  <main id="workspaceView" class="workspace-main hidden">
+    <label class="choose">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+      <span class="choose-cap">当前任务</span>
+      <b id="taskLabel" class="choose-label">加载中...</b>
+      <time id="taskTime"></time>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+      <select id="taskPicker" aria-label="切换任务"></select>
+    </label>
+
+    <section class="box hero">
+      <div class="row">
+        <div class="status-wrap">
+          <h1 id="statusHeading" aria-live="polite"></h1>
+          <span id="statusChip" class="status-chip hidden"></span>
         </div>
-        <div id="sidebarCounts" class="sidebar-counts"></div>
+        <div id="modelBox" class="model">
+          <small>指定模型</small>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2Q13 11 22 12Q13 13 12 22Q11 13 2 12Q11 11 12 2Z"/></svg>
+          <span id="modelName" class="model-name">未指定</span>
+        </div>
       </div>
-      <div id="runList" class="run-list"></div>
-    </aside>
+      <div class="brief">
+        <span>任务目标</span>
+        <b id="goalText">—</b>
+      </div>
+      <div id="stageTrack" class="track"></div>
+    </section>
 
-    <section id="detailCol" class="detail-col"></section>
+    <section id="statsBar" class="box stats">
+      <div class="stat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2"/></svg>
+        <div class="stat-body">
+          <span>开始时间</span>
+          <b id="statStart">—</b>
+        </div>
+      </div>
+      <div class="stat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a8 8 0 1 1-16 0 8 8 0 1 1 16 0M9 2h6M12 10v4l3-2m3-4 2-2"/></svg>
+        <div class="stat-body">
+          <span id="statDurationLabel">已用时间</span>
+          <b id="statDuration">—</b>
+        </div>
+      </div>
+      <div class="stat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20v-5m5 5V9m6 11V5m5 15V2"/></svg>
+        <div class="stat-body">
+          <span>观测步骤</span>
+          <b id="statSteps">0 步</b>
+        </div>
+      </div>
+      <div class="stat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg>
+        <div class="stat-body">
+          <span>最近活动</span>
+          <b id="statLastActivity">—</b>
+        </div>
+      </div>
+    </section>
+
+    <div class="panels">
+      <section class="box panel">
+        <div class="row">
+          <h2>最近活动</h2>
+          <button id="allLogBtn" type="button" class="link-btn">
+            <span>全部记录</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+          </button>
+        </div>
+        <ul id="timeline" class="timeline"></ul>
+      </section>
+
+      <section class="box panel">
+        <div class="row">
+          <h2>本轮交付</h2>
+          <span class="small">只读预览</span>
+        </div>
+        <div id="docs" class="docs"></div>
+      </section>
+    </div>
+
+    <footer class="work-footer">
+      <div class="meta">
+        <button id="techDetailBtn" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></svg>
+          <span>技术详情</span>
+        </button>
+        <span id="footerMeta" class="footer-note">纯本地只读 · 零 AI 轮询</span>
+      </div>
+      <div class="actions">
+        <button id="followLatestBtn" type="button" class="outline-btn" aria-pressed="true"></button>
+        <button id="refreshNowBtn" type="button" class="primary-btn"></button>
+      </div>
+    </footer>
   </main>
-
-  <footer class="footer">
-    PairTern Local Monitor · 纯本地环回只读视图 · 零 AI 轮询 · 零外部请求 · 关闭本窗口不影响后台任务完成交付与通知
-  </footer>
 </div>
+
+<dialog id="detailDialog" aria-labelledby="dialogHeading" aria-modal="true">
+  <div class="row dialog-head">
+    <h2 id="dialogHeading"></h2>
+    <button id="dialogCloseBtn" type="button" aria-label="关闭">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+    </button>
+  </div>
+  <div id="dialogContext" class="dialog-context"></div>
+  <div id="dialogBody" class="dialog-body" tabindex="-1"></div>
+</dialog>
 
 <script>
 (function () {
@@ -949,39 +1545,39 @@ html, body {
 
   var VISIBLE_POLL_MS = 2500;
   var HIDDEN_KEEPALIVE_MS = 20000;
+  var CLOCK_TICK_MS = 1000;
 
-  var state = {
-    selectedStoreToken: null,
-    selectedRunId: null,
-    followLatest: true,
-    lastResponse: null,
-    lastSuccessAt: null,
-    disconnected: false,
-    disconnectReason: "",
-    selectionNotice: "",
-    awaitingManualSelection: false,
-    recoveryInProgress: false,
-    requestSeq: 0,
-    activeRequestSeq: 0,
-    abortController: null,
-    pollTimer: null,
-    keepaliveTimer: null
+  var PHASES = ["已派发", "执行中", "等待复核", "复核中", "已结束"];
+
+  var MODE_LABELS = {
+    worktree: "工作树开发",
+    develop: "开发任务",
+    bundle: "打包任务",
+    simulation: "离线模拟",
+    unknown: "常规任务"
   };
 
-  var STATUS_META = {
-    running: { label: "运行中", tone: "tone-running" },
-    running_silent: { label: "运行中（静默≥90秒，非失败）", tone: "tone-silent" },
-    interrupted: { label: "疑似中断（先查原会话，勿重派）", tone: "tone-danger" },
-    created_unknown: { label: "已建档（实时状态未知）", tone: "tone-neutral" },
-    awaiting_review: { label: "待原会话认领与独立复核", tone: "tone-warn" },
-    awaiting_explanation: { label: "待原会话认领与失败说明", tone: "tone-warn" },
-    review_claimed: { label: "原会话已认领，独立复核中", tone: "tone-running" },
-    explanation_claimed: { label: "原会话已认领，失败说明中", tone: "tone-running" },
-    ack_pending: { label: "待补确认 ACK（仅确认，不重审）", tone: "tone-warn" },
-    completed_accepted: { label: "已结束 · 已接受（未自动合并）", tone: "tone-ok" },
-    completed_rejected: { label: "已结束 · 已拒绝（未整合）", tone: "tone-neutral" },
-    completed_failure_explained: { label: "已结束 · 失败已说明", tone: "tone-neutral" },
-    inconsistent: { label: "记录不一致（需人工核查）", tone: "tone-danger" }
+  var SOURCE_LABELS = {
+    monitored: "实时观测",
+    simulation: "离线模拟",
+    formal_only: "历史记录"
+  };
+
+  var TECH_SOURCE_LABELS = {
+    monitored: "实时侧车观测",
+    simulation: "离线模拟",
+    formal_only: "仅 L0 正式记录"
+  };
+
+  var FORMAL_STATE_ZH = {
+    created: "已派发，执行中",
+    awaiting_review: "已提交交付，等待独立复核",
+    awaiting_explanation: "交付失败，等待说明原因",
+    review_claimed: "正在独立复核中",
+    explanation_claimed: "正在处理失败说明",
+    ack_pending: "复核结论已保存，待最终确认",
+    completed: "已结束",
+    inconsistent: "记录异常，需人工核查"
   };
 
   var STAGE_LABELS = {
@@ -1001,44 +1597,235 @@ html, body {
     unknown: "锁状态未知"
   };
 
-  var EVENT_KIND_LABELS = {
-    stage_changed: "阶段切换",
-    session_started: "会话启动",
+  var EVENT_KIND_FALLBACK_ZH = {
+    stage_changed: "阶段更新",
+    session_started: "执行会话启动",
     file_read: "读取文件",
     file_edit: "修改文件",
     command: "执行命令",
-    agent: "代理活动",
-    heartbeat: "活动心跳",
-    error_signal: "错误信号"
+    agent: "执行端处理",
+    heartbeat: "运行心跳",
+    error_signal: "异常信号"
+  };
+
+  var STAGE_EVENT_SUMMARY_ZH = {
+    "starting dispatch": "开始派发任务",
+    "executor running": "执行端开始运行",
+    "host verifying worktree": "正在核验工作树改动",
+    "recording formal delivery": "正在保存正式交付",
+    "dispatching origin notification": "正在发送完成通知",
+    "dispatch finished (success)": "派发完成（已提交交付）",
+    "dispatch finished (failure)": "派发结束（交付失败）"
+  };
+
+  var EXACT_EVENT_SUMMARY_ZH = {
+    "session started": "执行会话已启动",
+    "executor stream finished (provisional)": "执行输出已结束（待核验）",
+    "executor stream error signal": "执行过程出现异常信号",
+    "activity heartbeat": "运行心跳",
+    "oversized output line heartbeat": "长输出运行心跳"
   };
 
   var NOTIF_LABELS = {
-    accepted: { label: "通知已受理（非验收）", tone: "tone-ok" },
-    rejected: { label: "通知被拒绝", tone: "tone-danger" },
-    uncertain: { label: "通知结果不确定", tone: "tone-warn" },
-    missing_unknown: { label: "通知回执缺失/未知", tone: "tone-neutral" },
-    conflict: { label: "通知回执或绑定冲突", tone: "tone-danger" }
+    accepted: "完成通知已发送（不等于验收）",
+    rejected: "完成通知未送达",
+    uncertain: "完成通知状态待确认",
+    missing_unknown: "暂无完成通知记录",
+    conflict: "完成通知记录异常"
+  };
+
+  var TECH_NOTIF_LABELS = {
+    accepted: "通知已受理（非验收）",
+    rejected: "通知被拒绝",
+    uncertain: "通知结果不确定",
+    missing_unknown: "通知回执缺失/未知",
+    conflict: "通知回执或绑定冲突"
   };
 
   var DECISION_LABELS = {
-    accepted: "已接受（不代表已自动合并或提交）",
+    accepted: "已接受（默认未合并/未提交）",
     rejected: "已拒绝（未接受、未整合）",
     failure_explained: "失败已说明（无已接受交付）"
   };
 
-  var MODE_LABELS = {
-    worktree: "工作树",
-    develop: "提案开发",
-    bundle: "打包提案",
-    simulation: "离线模拟",
-    unknown: "未知模式"
+  var DETAIL_STATE_ZH = {
+    ready: "已就绪",
+    metadata_missing: "无扩展任务信息，当前展示基础记录摘要",
+    metadata_corrupt: "扩展任务信息异常，已安全回退为基础记录摘要",
+    not_delivered: "任务尚未提交正式交付，暂不可查看",
+    delivery_succeeded: "正式交付已提交并核验通过（提交交付不等于复核通过）",
+    delivery_failed: "本次交付结果为失败（无有效交付）",
+    artifact_missing: "交付产物缺失，未展示未经核验的内容",
+    artifact_corrupt: "交付产物完整性核验失败，未展示不可信内容",
+    not_applicable: "当前任务模式不含工作树变更文件清单",
+    not_reviewed: "尚未开始独立复核，当前展示状态摘要",
+    awaiting_explanation: "交付失败，等待编排端认领并说明原因",
+    review_in_progress: "编排端已认领，正在独立复核中",
+    explanation_in_progress: "编排端已认领，正在处理失败说明",
+    ack_pending: "复核结论已保存，仅待最终确认（请勿重审）",
+    completed: "独立复核与最终确认已结束（默认未自动合并）",
+    inconsistent: "任务记录不一致，需人工核查，暂不可查看"
   };
 
-  var SOURCE_LABELS = {
-    monitored: "实时侧车观测",
-    simulation: "离线模拟",
-    formal_only: "仅 L0 正式记录"
+  var DETAIL_UNAVAILABLE_SUB_ZH = {
+    not_delivered: "尚未交付",
+    delivery_failed: "交付失败",
+    artifact_missing: "产物缺失",
+    artifact_corrupt: "核验失败",
+    not_applicable: "无清单",
+    inconsistent: "记录异常"
   };
+
+  var REJECTION_CODE_ZH = {
+    binding_mismatch: "展示副本与当前正式记录不匹配",
+    unsafe_content: "展示副本包含不允许展示的内容",
+    unsupported_display_schema: "展示副本格式不受支持",
+    invalid_schema: "展示副本格式不受支持",
+    invalid_authority: "展示副本来源标记无效",
+    invalid_prepared_by: "展示副本准备方标记无效",
+    too_large: "展示副本超出大小限制",
+    invalid_encoding: "展示副本编码无效",
+    corrupt_json: "展示副本文件损坏",
+    unsafe_path: "展示副本路径不安全",
+    io_error: "无法读取展示副本文件",
+    formal_record_unverifiable: "无法核验对应的正式记录",
+    stage_not_reached: "当前阶段尚未开放展示副本",
+    artifact_unverified: "交付产物未通过完整性核验",
+    formal_inconsistent: "任务记录存在异常"
+  };
+
+  var METADATA_STATUS_ZH = {
+    valid: "完整",
+    missing: "无扩展信息",
+    corrupt: "异常（已安全回退）"
+  };
+
+  var ARTIFACT_KIND_ZH = {
+    worktree_v2: "工作树交付（含过程观测）",
+    worktree_v1: "工作树交付",
+    development_proposal: "开发提案",
+    simulation: "离线模拟交付",
+    development_failure: "开发失败记录",
+    execution_failure: "执行失败记录"
+  };
+
+  var HOST_CHECK_ZH = {
+    changed_files_utf8_nonempty_no_nul: "变更文件编码与非空检查",
+    worktree_snapshot_stable: "工作树快照稳定性检查",
+    git_linked_worktree_equivalent: "独立工作树一致性检查"
+  };
+
+  var PREFLIGHT_DIAGNOSTIC_ZH = {
+    origin_missing: "缺少发起会话标识",
+    origin_invalid: "发起会话标识无效",
+    environment_missing: "缺少必要运行环境",
+    profile_missing: "本地运行配置缺失",
+    profile_invalid: "本地运行配置无效",
+    profile: "本地运行配置检查未通过",
+    host_pin: "宿主程序校验未通过",
+    host_changed: "宿主程序发生变化",
+    invalid_pin: "程序校验配置无效",
+    provider_path: "执行器路径无效",
+    provider_unavailable: "执行器不可用",
+    provider_read: "无法读取执行器程序",
+    provider_changed: "执行器程序发生变化",
+    provider_version: "执行器版本不匹配",
+    provider_launch: "执行器启动失败",
+    provider_timeout: "执行器响应超时",
+    provider_exit: "执行器异常退出",
+    provider_io: "执行器读写异常",
+    provider_encoding: "执行器输出编码异常",
+    provider_warning: "执行器返回异常告警",
+    global_context: "全局上下文检查未通过",
+    workspace_context: "工作区上下文检查未通过",
+    workspace_hooks_or_settings: "工作区存在不允许的钩子或配置",
+    ancestor_context_risk: "上级目录存在不安全上下文文件",
+    settings: "本地设置检查未通过",
+    context: "运行上下文检查未通过",
+    worker_directory: "工作目录检查未通过",
+    worktree_invalid: "工作树目录无效",
+    worktree_overlap: "工作树目录存在重叠冲突",
+    worktree_not_linked: "目标目录不是受管的独立工作树",
+    worktree_dirty: "工作树存在未清理改动",
+    worktree_busy: "工作树正被其他任务占用",
+    worktree_lock_failed: "工作树占用检查失败",
+    worktree_symlink_rejected: "工作树包含不允许的符号链接",
+    worktree_unsafe_path: "工作树包含不安全路径",
+    worktree_limit_exceeded: "工作树改动超出允许范围",
+    worktree_snapshot_failed: "工作树快照检查失败",
+    git_unavailable: "Git 不可用",
+    git_pin_mismatch: "Git 程序校验未通过",
+    git_invalid_path: "Git 路径无效",
+    git_failed: "Git 检查执行失败",
+    invalid_request: "派发请求参数无效",
+    invalid_prompt: "任务内容不符合规范",
+    invalid_store_root: "存储目录无效",
+    snapshot_changed: "工作树状态在核验期间发生变化",
+    package_too_large: "打包内容超出大小限制"
+  };
+
+  var FAILURE_STAGE_ZH = {
+    preflight: "启动前检查",
+    execution: "任务执行",
+    verification: "工作树核验",
+    delivery: "交付记录",
+    notification: "完成通知"
+  };
+
+  var DETAIL_LABEL_TTL_MS = 30000;
+
+  var FILE_KIND_LABELS = {
+    added: "新增",
+    modified: "修改",
+    deleted: "删除",
+    other: "其他",
+    unknown: "未知"
+  };
+
+  var state = {
+    selectedStoreToken: null,
+    selectedRunId: null,
+    followLatest: true,
+    lastResponse: null,
+    lastSuccessAt: null,
+    serverClockOffsetMs: 0,
+    disconnected: false,
+    disconnectReason: "",
+    pausedKeepalive: false,
+    selectionNotice: "",
+    awaitingManualSelection: false,
+    recoveryInProgress: false,
+    requestSeq: 0,
+    activeRequestSeq: 0,
+    abortController: null,
+    pollTimer: null,
+    keepaliveTimer: null,
+    clockTimer: null,
+    detailRequestSeq: 0,
+    detailAbortController: null,
+    activeModal: null,
+    dialogTriggerEl: null,
+    dialogTriggerMeta: null,
+    detailButtonModes: {}
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function cleanText(raw) {
+    return String(raw === undefined || raw === null ? "" : raw).replace(
+      /[\u0000-\u001F\u007F\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g,
+      " "
+    );
+  }
+
+  function cleanMultilineText(raw) {
+    return String(raw === undefined || raw === null ? "" : raw)
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .replace(/[\u0000-\u0009\u000B-\u001F\u007F\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g, " ");
+  }
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -1046,164 +1833,441 @@ html, body {
       node.className = className;
     }
     if (text !== undefined && text !== null) {
-      node.textContent = cleanText(String(text));
+      node.textContent = cleanText(text);
     }
     return node;
   }
 
   function clearNode(node) {
+    if (!node) {
+      return;
+    }
     while (node.firstChild) {
       node.removeChild(node.firstChild);
     }
   }
 
-  function cleanText(raw) {
-    return raw.replace(/[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, " ");
+  function cloneIcon(name) {
+    var bank = $("iconBank");
+    if (bank && bank.children) {
+      for (var i = 0; i < bank.children.length; i++) {
+        var child = bank.children[i];
+        var attr = typeof child.getAttribute === "function" ? child.getAttribute("data-ic") : "";
+        if (attr === name && typeof child.cloneNode === "function") {
+          var copy = child.cloneNode(true);
+          if (typeof copy.removeAttribute === "function") {
+            copy.removeAttribute("data-ic");
+          }
+          return copy;
+        }
+      }
+    }
+    return el("span", "ic-fallback", "");
   }
 
-  function formatActor(actor) {
-    if (!actor || !actor.label) {
-      return "未知";
-    }
-    if (actor.model) {
-      return actor.label + " (" + actor.model + ")";
-    }
-    return actor.label;
+  function pad2(n) {
+    return n < 10 ? "0" + String(n) : String(n);
   }
 
-  function formatNextActor(run) {
-    var na = run.next_actor;
-    if (na === "executor") {
-      return run.executor && run.executor.label ? "执行端 · " + run.executor.label : "执行端";
-    }
-    if (na === "orchestrator") {
-      return run.orchestrator && run.orchestrator.label ? "编排端 · " + run.orchestrator.label : "编排端（原会话）";
-    }
-    if (na === "host") {
-      return "本地主机校验";
-    }
-    if (na === "human") {
-      return "人工核查";
-    }
-    if (na === "none") {
-      return "无（已结束）";
-    }
-    return "未知";
+  function getLocalTimeZone() {
+    try {
+      if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+        var tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (tz) {
+          return cleanText(tz);
+        }
+      }
+    } catch (_err) {}
+    var offMin = -new Date().getTimezoneOffset();
+    var sign = offMin >= 0 ? "+" : "-";
+    var abs = Math.abs(offMin);
+    return "UTC" + sign + pad2(Math.floor(abs / 60)) + ":" + pad2(abs % 60);
   }
 
-  function formatDurationSecs(secs) {
-    if (typeof secs !== "number" || !isFinite(secs) || secs < 0) {
+  function parseTimestampMs(iso) {
+    if (!iso || typeof iso !== "string") {
+      return NaN;
+    }
+    var ms = Date.parse(iso);
+    return isFinite(ms) ? ms : NaN;
+  }
+
+  function formatLocalTime(isoOrMs) {
+    var ms = typeof isoOrMs === "number" ? isoOrMs : parseTimestampMs(isoOrMs);
+    if (!isFinite(ms)) {
       return "—";
     }
-    var s = Math.floor(secs);
-    var h = Math.floor(s / 3600);
-    var m = Math.floor((s % 3600) / 60);
-    var rem = s % 60;
-    if (h > 0) {
-      return h + "时" + m + "分" + rem + "秒";
-    }
-    if (m > 0) {
-      return m + "分" + rem + "秒";
-    }
-    return rem + "秒";
+    var d = new Date(ms);
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
   }
 
-  function computeElapsedSecs(run, generatedAt) {
-    if (!run.created_at) {
+  function formatLocalDateTime(isoOrMs) {
+    var ms = typeof isoOrMs === "number" ? isoOrMs : parseTimestampMs(isoOrMs);
+    if (!isFinite(ms)) {
+      return "—";
+    }
+    var d = new Date(ms);
+    return (
+      d.getFullYear() +
+      "-" +
+      pad2(d.getMonth() + 1) +
+      "-" +
+      pad2(d.getDate()) +
+      " " +
+      pad2(d.getHours()) +
+      ":" +
+      pad2(d.getMinutes()) +
+      ":" +
+      pad2(d.getSeconds())
+    );
+  }
+
+  function formatLocalShortDateTime(isoOrMs) {
+    var ms = typeof isoOrMs === "number" ? isoOrMs : parseTimestampMs(isoOrMs);
+    if (!isFinite(ms)) {
+      return "时间未知";
+    }
+    var d = new Date(ms);
+    return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+
+  function formatDurationParts(secs) {
+    if (typeof secs !== "number" || !isFinite(secs) || secs < 0) {
       return null;
     }
-    var startMs = Date.parse(run.created_at);
+    var s = Math.floor(secs);
+    return {
+      h: Math.floor(s / 3600),
+      m: Math.floor((s % 3600) / 60),
+      s: s % 60
+    };
+  }
+
+  function formatDurationText(secs) {
+    var p = formatDurationParts(secs);
+    if (!p) {
+      return "—";
+    }
+    if (p.h > 0) {
+      return p.h + "时" + p.m + "分" + p.s + "秒";
+    }
+    return p.m + "分" + p.s + "秒";
+  }
+
+  function renderDurationInto(node, secs) {
+    clearNode(node);
+    var p = formatDurationParts(secs);
+    if (!p) {
+      node.textContent = "—";
+      return;
+    }
+    if (p.h > 0) {
+      node.appendChild(document.createTextNode(String(p.h)));
+      node.appendChild(el("small", "", "时"));
+    }
+    node.appendChild(document.createTextNode(String(p.m)));
+    node.appendChild(el("small", "", "分"));
+    node.appendChild(document.createTextNode(String(p.s)));
+    node.appendChild(el("small", "", "秒"));
+  }
+
+  function shortRunId(runId) {
+    var clean = cleanText(runId || "");
+    if (!clean) {
+      return "unknown";
+    }
+    if (clean.length <= 24) {
+      return clean;
+    }
+    return clean.slice(0, 12) + "…" + clean.slice(-6);
+  }
+
+  function getActorName(actor, fallback) {
+    if (actor && typeof actor.label === "string") {
+      var trimmed = cleanText(actor.label).trim();
+      if (trimmed && trimmed.toLowerCase() !== "unknown") {
+        return trimmed;
+      }
+    }
+    return fallback;
+  }
+
+  function getExecutorModel(run) {
+    if (run && run.executor && typeof run.executor.model === "string") {
+      var trimmed = cleanText(run.executor.model).trim();
+      if (trimmed && trimmed.toLowerCase() !== "unknown") {
+        return trimmed;
+      }
+    }
+    return null;
+  }
+
+  function isEndedRun(run) {
+    if (!run) {
+      return true;
+    }
+    var ds = run.display_status;
+    return (
+      ds === "completed_accepted" ||
+      ds === "completed_rejected" ||
+      ds === "completed_failure_explained" ||
+      ds === "interrupted" ||
+      ds === "inconsistent" ||
+      ds === "created_unknown" ||
+      run.formal_state === "completed"
+    );
+  }
+
+  function computeElapsedSecs(run, snap) {
+    if (!run) {
+      return null;
+    }
+    var startMs = parseTimestampMs(run.created_at);
     if (!isFinite(startMs)) {
       return null;
     }
-    var endIso = run.acknowledged_at || run.resolved_at || generatedAt;
-    var endMs = endIso ? Date.parse(endIso) : NaN;
+    var endMs = NaN;
+    if (isEndedRun(run) || state.disconnected) {
+      var frozenIso =
+        run.acknowledged_at ||
+        run.resolved_at ||
+        run.delivered_at ||
+        run.last_event_at ||
+        run.updated_at ||
+        (snap ? snap.generated_at : null) ||
+        run.created_at;
+      endMs = parseTimestampMs(frozenIso);
+    } else {
+      endMs = Date.now() + state.serverClockOffsetMs;
+    }
     if (!isFinite(endMs)) {
       return null;
     }
     return Math.max(0, Math.floor((endMs - startMs) / 1000));
   }
 
-  function computeFourStages(run) {
-    var ds = run.display_status;
-    var s1 = { name: "1. 建档", state: "已完成", cls: "step-done", time: run.created_at || "—" };
-    var s2 = { name: "2. 执行", state: "待开始", cls: "", time: run.delivered_at || "—" };
-    var s3 = { name: "3. 复核", state: "待开始", cls: "", time: run.resolved_at || run.claimed_at || "—" };
-    var s4 = { name: "4. 结束", state: "待开始", cls: "", time: run.acknowledged_at || "—" };
-
-    if (ds === "inconsistent") {
-      s1.state = "需人工核查";
-      s1.cls = "step-danger";
-      s2.state = "记录不一致";
-      s2.cls = "step-danger";
-      s3.state = "停止自动推进";
-      s3.cls = "step-danger";
-      s4.state = "未结束";
-      s4.cls = "step-danger";
-      return [s1, s2, s3, s4];
+  function getLatestActivityIso(run) {
+    if (!run) {
+      return null;
     }
-
-    if (ds === "running" || ds === "running_silent") {
-      var stLabel = run.stage && STAGE_LABELS[run.stage] ? STAGE_LABELS[run.stage] : "进行中";
-      s2.state = ds === "running_silent" ? stLabel + "（静默≥90秒）" : stLabel;
-      s2.cls = ds === "running_silent" ? "step-warn" : "step-active";
-      return [s1, s2, s3, s4];
+    if (Array.isArray(run.recent_events) && run.recent_events.length > 0) {
+      var lastEv = run.recent_events[run.recent_events.length - 1];
+      if (lastEv && lastEv.at) {
+        return lastEv.at;
+      }
     }
-
-    if (ds === "interrupted") {
-      s2.state = "疑似中断（勿重派）";
-      s2.cls = "step-danger";
-      s3.state = "先查原会话现场";
-      s3.cls = "step-warn";
-      return [s1, s2, s3, s4];
-    }
-
-    if (ds === "created_unknown") {
-      s2.state = "实时状态未知";
-      s2.cls = "step-warn";
-      return [s1, s2, s3, s4];
-    }
-
-    if (ds === "awaiting_review" || ds === "awaiting_explanation") {
-      s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
-      s2.cls = "step-done";
-      s3.state = ds === "awaiting_review" ? "待原会话认领复核" : "待原会话认领说明";
-      s3.cls = "step-warn";
-      return [s1, s2, s3, s4];
-    }
-
-    if (ds === "review_claimed" || ds === "explanation_claimed") {
-      s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
-      s2.cls = "step-done";
-      s3.state = ds === "review_claimed" ? "原会话独立复核中" : "原会话失败说明中";
-      s3.cls = "step-active";
-      return [s1, s2, s3, s4];
-    }
-
-    if (ds === "ack_pending") {
-      s2.state = "已交付";
-      s2.cls = "step-done";
-      s3.state = "已裁决（待补 ACK）";
-      s3.cls = "step-done";
-      s4.state = "待确认 ACK（不重审）";
-      s4.cls = "step-warn";
-      return [s1, s2, s3, s4];
-    }
-
-    s2.state = run.delivery_outcome === "failure" ? "已交付（失败）" : "已交付（成功）";
-    s2.cls = "step-done";
-    s3.state = "已完成裁决";
-    s3.cls = "step-done";
-    s4.state = "已结束（未自动整合）";
-    s4.cls = "step-done";
-    return [s1, s2, s3, s4];
+    return (
+      run.last_event_at ||
+      run.acknowledged_at ||
+      run.resolved_at ||
+      run.claimed_at ||
+      run.delivered_at ||
+      run.updated_at ||
+      run.created_at ||
+      null
+    );
   }
 
-  function setRefreshBadge(mode, text) {
-    var badge = document.getElementById("refreshStatus");
-    var label = document.getElementById("refreshStatusText");
-    badge.className = "refresh-status " + mode;
-    label.textContent = text;
+  function getStatusVisual(run) {
+    var ds = run.display_status;
+    var orch = getActorName(run.orchestrator, "编排端");
+    var exec = getActorName(run.executor, "执行端");
+
+    if (ds === "running") {
+      var title = exec + " 正在执行";
+      if (run.stage === "verifying_worktree") {
+        title = "正在核验工作树改动";
+      } else if (run.stage === "recording_delivery") {
+        title = "正在保存正式交付";
+      } else if (run.stage === "notifying") {
+        title = "正在通知 " + orch;
+      } else if (run.stage === "starting") {
+        title = exec + " 正在启动";
+      }
+      return { theme: "theme-running", icon: "play", title: title, chip: "", phase: 1, phaseMark: "active" };
+    }
+    if (ds === "running_silent") {
+      var silentNote =
+        typeof run.silent_secs === "number"
+          ? "已静默 " + formatDurationText(run.silent_secs) + " · 并非失败"
+          : "静默超 90 秒 · 并非失败";
+      return { theme: "theme-warn", icon: "clock", title: exec + " 静默执行中", chip: silentNote, phase: 1, phaseMark: "active" };
+    }
+    if (ds === "interrupted") {
+      return { theme: "theme-danger", icon: "warn", title: "疑似中断，请先核查现场", chip: "请勿自动重派", phase: 1, phaseMark: "fail" };
+    }
+    if (ds === "created_unknown") {
+      return { theme: "theme-neutral", icon: "clock", title: "已派发，实时状态未知", chip: "无实时进度", phase: 1, phaseMark: "unknown" };
+    }
+    if (ds === "awaiting_review") {
+      return { theme: "theme-warn", icon: "clock", title: "等待 " + orch + " 复核", chip: "已交付，尚未验收", phase: 2, phaseMark: "active" };
+    }
+    if (ds === "awaiting_explanation") {
+      return { theme: "theme-danger", icon: "warn", title: "交付失败，等待 " + orch + " 说明", chip: "无有效交付", phase: 2, phaseMark: "fail" };
+    }
+    if (ds === "review_claimed") {
+      return { theme: "theme-running", icon: "review", title: orch + " 正在复核", chip: "独立复核中", phase: 3, phaseMark: "active" };
+    }
+    if (ds === "explanation_claimed") {
+      return { theme: "theme-warn", icon: "review", title: orch + " 正在说明失败", chip: "失败说明中", phase: 3, phaseMark: "active" };
+    }
+    if (ds === "ack_pending") {
+      var ackTitle = "复核已完成，待最终确认";
+      if (run.resolution_decision === "accepted") {
+        ackTitle = "已通过待确认，请勿重审";
+      } else if (run.resolution_decision === "rejected") {
+        ackTitle = "未通过待确认，请勿重审";
+      } else if (run.resolution_decision === "failure_explained") {
+        ackTitle = "失败已说明，待最终确认";
+      }
+      return { theme: "theme-warn", icon: "clock", title: ackTitle, chip: "仅需确认 · 请勿重审", phase: 4, phaseMark: "active" };
+    }
+    if (ds === "completed_accepted") {
+      return { theme: "theme-ok", icon: "check", title: "复核通过，任务完成", chip: "默认未合并", phase: 4, phaseMark: "done" };
+    }
+    if (ds === "completed_rejected") {
+      return { theme: "theme-danger", icon: "warn", title: "复核未通过，任务结束", chip: "未接受 · 未合并", phase: 4, phaseMark: "fail" };
+    }
+    if (ds === "completed_failure_explained") {
+      return { theme: "theme-danger", icon: "warn", title: "执行失败，已说明结束", chip: "无有效交付", phase: 4, phaseMark: "fail" };
+    }
+    if (ds === "inconsistent") {
+      return { theme: "theme-danger", icon: "warn", title: "记录异常，需人工核查", chip: "已暂停自动推进", phase: 4, phaseMark: "error" };
+    }
+    return { theme: "theme-neutral", icon: "clock", title: "状态未知", chip: "", phase: 0, phaseMark: "unknown" };
+  }
+
+  function getTaskPrimaryLabel(run) {
+    if (run && typeof run.task_code === "string" && run.task_code.trim()) {
+      return cleanText(run.task_code.trim());
+    }
+    var modeLabel = MODE_LABELS[run ? run.mode : ""] || "常规任务";
+    return modeLabel + " · " + shortRunId(run ? run.run_id : "");
+  }
+
+  function getTaskGoalLabel(run) {
+    if (run && typeof run.task_title === "string" && run.task_title.trim()) {
+      return cleanText(run.task_title.trim());
+    }
+    var modeLabel = MODE_LABELS[run ? run.mode : ""] || "常规任务";
+    return (
+      modeLabel +
+      " · " +
+      formatLocalShortDateTime(run ? run.created_at : null) +
+      " · " +
+      shortRunId(run ? run.run_id : "")
+    );
+  }
+
+  function isSafeRelDisplayPath(raw) {
+    if (!raw || raw.length > 260) {
+      return false;
+    }
+    if (
+      raw.charAt(0) === "/" ||
+      raw.indexOf("\\") !== -1 ||
+      raw.indexOf("..") !== -1 ||
+      raw.indexOf(":") !== -1
+    ) {
+      return false;
+    }
+    return !/[\s<>:"|?*]/.test(raw);
+  }
+
+  function formatStandardizedSummary(kind, rawSummary, stepId, exitCode) {
+    var summary = cleanText(rawSummary || "").trim();
+    var lower = summary.toLowerCase();
+
+    if (kind === "stage_changed" && STAGE_EVENT_SUMMARY_ZH[lower]) {
+      return STAGE_EVENT_SUMMARY_ZH[lower];
+    }
+    if (STAGE_EVENT_SUMMARY_ZH[lower]) {
+      return STAGE_EVENT_SUMMARY_ZH[lower];
+    }
+    if (EXACT_EVENT_SUMMARY_ZH[lower]) {
+      return EXACT_EVENT_SUMMARY_ZH[lower];
+    }
+
+    var parsedStepId = "";
+    var body = summary;
+    var stepMatch = /^Step #([A-Za-z0-9._-]+):\s*(.*)$/i.exec(summary);
+    if (stepMatch) {
+      parsedStepId = stepMatch[1];
+      body = stepMatch[2].trim();
+    }
+    var displayStepId = (stepId ? cleanText(stepId).trim() : "") || parsedStepId;
+    var prefix = displayStepId ? "步骤 #" + displayStepId + "：" : "";
+    var bodyLower = body.toLowerCase();
+
+    var text = null;
+    var exitFromSummary = null;
+
+    if (bodyLower === "agent activity") {
+      text = "执行端处理";
+    } else if (bodyLower === "tool activity") {
+      text = "工具调用";
+    } else if (bodyLower === "activity") {
+      text = "执行活动";
+    } else if (bodyLower === "step error signal") {
+      text = "出现异常信号";
+    } else if (bodyLower === "running command") {
+      text = "正在执行命令";
+    } else if (bodyLower === "command finished") {
+      text = "命令已结束";
+    } else if (bodyLower === "command activity") {
+      text = "执行命令";
+    } else if (/^command finished \(exit (-?\d+)\)$/.test(bodyLower)) {
+      var exMatch = /^command finished \(exit (-?\d+)\)$/.exec(bodyLower);
+      text = "命令已结束";
+      exitFromSummary = Number(exMatch[1]);
+    } else if (bodyLower === "editing file") {
+      text = "正在修改文件";
+    } else if (bodyLower === "edited file") {
+      text = "已修改文件";
+    } else if (bodyLower === "file edit activity") {
+      text = "修改文件";
+    } else if (bodyLower === "reading file") {
+      text = "正在读取文件";
+    } else if (bodyLower === "read file") {
+      text = "已读取文件";
+    } else if (bodyLower === "file read activity") {
+      text = "读取文件";
+    } else {
+      var editRel = /^(editing|edited|file edit activity)\s+(.+)$/i.exec(body);
+      if (editRel && isSafeRelDisplayPath(editRel[2])) {
+        var editVerb = editRel[1].toLowerCase();
+        text =
+          (editVerb === "editing" ? "正在修改 " : editVerb === "edited" ? "已修改 " : "修改文件 ") +
+          editRel[2];
+      } else {
+        var readRel = /^(reading|read|file read activity)\s+(.+)$/i.exec(body);
+        if (readRel && isSafeRelDisplayPath(readRel[2])) {
+          var readVerb = readRel[1].toLowerCase();
+          text =
+            (readVerb === "reading" ? "正在读取 " : readVerb === "read" ? "已读取 " : "读取文件 ") +
+            readRel[2];
+        }
+      }
+    }
+
+    if (!text) {
+      text = EVENT_KIND_FALLBACK_ZH[kind] || "运行活动";
+    }
+
+    var finalExit =
+      typeof exitCode === "number" && isFinite(exitCode) ? exitCode : exitFromSummary;
+    var line = prefix + text;
+    if (typeof finalExit === "number" && isFinite(finalExit)) {
+      line += "（退出码 " + finalExit + "）";
+    }
+    return line;
+  }
+
+  function formatEventLine(ev) {
+    if (!ev || typeof ev !== "object") {
+      return "运行活动";
+    }
+    return formatStandardizedSummary(ev.kind, ev.summary, ev.step_id, ev.exit_code);
   }
 
   function buildSnapshotUrl(keepalive, storeToken) {
@@ -1216,11 +2280,15 @@ html, body {
     return "/api/snapshot";
   }
 
-  function clearWorkspaceDom() {
-    clearNode(document.getElementById("sidebarCounts"));
-    clearNode(document.getElementById("runList"));
-    clearNode(document.getElementById("detailCol"));
-    document.getElementById("workspaceView").classList.add("hidden");
+  function buildDetailUrl(storeToken, runId, kind) {
+    return (
+      "/api/detail?store=" +
+      encodeURIComponent(storeToken) +
+      "&run=" +
+      encodeURIComponent(runId) +
+      "&kind=" +
+      encodeURIComponent(kind)
+    );
   }
 
   function abortPendingRequest() {
@@ -1232,28 +2300,211 @@ html, body {
     }
   }
 
-  function markDisconnected(reason) {
-    state.disconnected = true;
-    state.disconnectReason = reason;
-    setRefreshBadge("disconnected", "服务已退出 · 非实时");
-    renderAll();
+  function abortPendingDetailRequest() {
+    state.detailRequestSeq += 1;
+    if (state.detailAbortController) {
+      try {
+        state.detailAbortController.abort();
+      } catch (_err) {}
+      state.detailAbortController = null;
+    }
+  }
+
+  function isNodeConnected(node) {
+    if (!node) {
+      return false;
+    }
+    if (typeof node.isConnected === "boolean") {
+      return node.isConnected;
+    }
+    var cur = node;
+    while (cur) {
+      if (cur === document || cur === document.body || cur === document.documentElement) {
+        return true;
+      }
+      if (cur.id) {
+        try {
+          if ($(cur.id) === cur) {
+            return true;
+          }
+        } catch (_err) {}
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function findConnectedDocButtonByKind(kind) {
+    var docs = $("docs");
+    if (!docs || !kind) {
+      return null;
+    }
+    var stack = [docs];
+    while (stack.length > 0) {
+      var cur = stack.pop();
+      if (
+        cur &&
+        cur.tagName === "BUTTON" &&
+        typeof cur.getAttribute === "function" &&
+        cur.getAttribute("data-detail-kind") === kind
+      ) {
+        return isNodeConnected(cur) ? cur : null;
+      }
+      if (cur && cur.children) {
+        for (var i = cur.children.length - 1; i >= 0; i--) {
+          stack.push(cur.children[i]);
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveRestoreFocusTarget(prevEl, meta) {
+    if (meta && meta.kind) {
+      var liveDocBtn = findConnectedDocButtonByKind(meta.kind);
+      if (liveDocBtn && !liveDocBtn.disabled) {
+        return liveDocBtn;
+      }
+    }
+    if (prevEl && isNodeConnected(prevEl) && !prevEl.disabled) {
+      return prevEl;
+    }
+    if (meta && meta.id) {
+      var byIdEl = null;
+      try {
+        byIdEl = $(meta.id);
+      } catch (_err) {}
+      if (byIdEl && isNodeConnected(byIdEl) && !byIdEl.disabled) {
+        return byIdEl;
+      }
+    }
+    var fallbackBtn = $("refreshNowBtn");
+    if (fallbackBtn && isNodeConnected(fallbackBtn) && !fallbackBtn.disabled) {
+      return fallbackBtn;
+    }
+    return null;
+  }
+
+  function closeDialog(restoreFocus) {
+    abortPendingDetailRequest();
+    state.activeModal = null;
+    var dlg = $("detailDialog");
+    if (dlg) {
+      clearNode($("dialogHeading"));
+      clearNode($("dialogContext"));
+      clearNode($("dialogBody"));
+      if (dlg.open) {
+        if (typeof dlg.close === "function") {
+          try {
+            dlg.close();
+          } catch (_err) {}
+        } else {
+          dlg.open = false;
+        }
+      }
+    }
+    var prev = state.dialogTriggerEl;
+    var meta = state.dialogTriggerMeta;
+    state.dialogTriggerEl = null;
+    state.dialogTriggerMeta = null;
+    if (restoreFocus) {
+      var target = resolveRestoreFocusTarget(prev, meta);
+      if (target && typeof target.focus === "function") {
+        try {
+          target.focus();
+        } catch (_err) {}
+      }
+    }
+  }
+
+  function openDialog(triggerEl, title, triggerMeta) {
+    var dlg = $("detailDialog");
+    if (!dlg) {
+      return;
+    }
+    var effectiveTrigger = triggerEl || document.activeElement || null;
+    state.dialogTriggerEl = effectiveTrigger;
+    if (triggerMeta) {
+      state.dialogTriggerMeta = triggerMeta;
+    } else if (
+      effectiveTrigger &&
+      typeof effectiveTrigger.getAttribute === "function" &&
+      effectiveTrigger.getAttribute("data-detail-kind")
+    ) {
+      state.dialogTriggerMeta = { kind: effectiveTrigger.getAttribute("data-detail-kind") };
+    } else if (effectiveTrigger && effectiveTrigger.id) {
+      state.dialogTriggerMeta = { id: effectiveTrigger.id };
+    } else {
+      state.dialogTriggerMeta = null;
+    }
+    $("dialogHeading").textContent = cleanText(title);
+    clearNode($("dialogContext"));
+    clearNode($("dialogBody"));
+    if (!dlg.open) {
+      if (typeof dlg.showModal === "function") {
+        dlg.showModal();
+      } else {
+        dlg.open = true;
+      }
+    }
+    var body = $("dialogBody");
+    if (body) {
+      body.scrollTop = 0;
+    }
+    var closeBtn = $("dialogCloseBtn");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      try {
+        closeBtn.focus();
+      } catch (_err) {}
+    }
+  }
+
+  function clearWorkspaceDom() {
+    closeDialog(false);
+    state.detailButtonModes = {};
+    clearNode($("taskPicker"));
+    $("taskLabel").textContent = "";
+    $("taskTime").textContent = "";
+    clearNode($("statusHeading"));
+    $("statusChip").textContent = "";
+    $("statusChip").classList.add("hidden");
+    $("modelName").textContent = "未指定";
+    $("goalText").textContent = "—";
+    clearNode($("stageTrack"));
+    $("statStart").textContent = "—";
+    $("statDurationLabel").textContent = "已用时间";
+    $("statDuration").textContent = "—";
+    $("statSteps").textContent = "0 步";
+    $("statLastActivity").textContent = "—";
+    clearNode($("timeline"));
+    clearNode($("docs"));
+    $("workspaceView").classList.add("hidden");
   }
 
   function isManualSelectionPending(data) {
     return Boolean(state.awaitingManualSelection && data && data.store_binding_mode !== "explicit");
   }
 
+  function markDisconnected(reason) {
+    state.disconnected = true;
+    state.pausedKeepalive = false;
+    state.disconnectReason = reason;
+    renderAll();
+  }
+
   function handleStoreSelectionInvalidated() {
     abortPendingRequest();
+    closeDialog(false);
     state.selectedStoreToken = null;
     state.selectedRunId = null;
     state.followLatest = true;
     state.lastResponse = null;
+    state.detailButtonModes = {};
     state.disconnected = false;
     state.disconnectReason = "";
     state.awaitingManualSelection = true;
-    state.selectionNotice = "当前所选存储根已从已知列表移除、失效或清单已变化，已清空旧任务与详情，并回到安全选择状态。";
-    setRefreshBadge("paused", "所选存储根已失效 · 已重置");
+    state.selectionNotice =
+      "当前所选存储根已从已知列表移除、失效或清单已变化，已清空旧任务与详情，并回到安全选择状态。";
     clearWorkspaceDom();
     renderAll();
     if (!state.recoveryInProgress) {
@@ -1284,23 +2535,33 @@ html, body {
           return null;
         }
         if (!res.ok) {
-          return res.json().catch(function () { return null; }).then(function (errBody) {
-            if (seq !== state.requestSeq) {
+          return res
+            .json()
+            .catch(function () {
               return null;
-            }
-            state.activeRequestSeq = 0;
-            state.abortController = null;
-            var errCode = errBody && typeof errBody.error === "string" ? errBody.error : "";
-            var isSelectionInvalid = requestedToken !== null &&
-              (errCode === "store_selection_invalid" || res.status === 403 || res.status === 404);
-            if (isSelectionInvalid) {
-              handleStoreSelectionInvalidated();
+            })
+            .then(function (errBody) {
+              if (seq !== state.requestSeq) {
+                return null;
+              }
+              state.activeRequestSeq = 0;
+              state.abortController = null;
+              var errCode = errBody && typeof errBody.error === "string" ? errBody.error : "";
+              var isSelectionInvalid =
+                requestedToken !== null &&
+                (errCode === "store_selection_invalid" || res.status === 403 || res.status === 404);
+              if (isSelectionInvalid) {
+                handleStoreSelectionInvalidated();
+                return null;
+              }
+              state.recoveryInProgress = false;
+              markDisconnected(
+                "本地看板请求被拒绝或服务异常（HTTP " +
+                  res.status +
+                  "）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。"
+              );
               return null;
-            }
-            state.recoveryInProgress = false;
-            markDisconnected("本地看板请求被拒绝或服务异常（HTTP " + res.status + "）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。");
-            return null;
-          });
+            });
         }
         return res.json().then(function (data) {
           if (seq !== state.requestSeq) {
@@ -1315,23 +2576,36 @@ html, body {
             }
             throw new Error("invalid_snapshot_payload");
           }
-          if (requestedToken !== null && (data.selection_required || !data.active_store || data.active_store.token !== requestedToken)) {
+          if (
+            requestedToken !== null &&
+            (data.selection_required || !data.active_store || data.active_store.token !== requestedToken)
+          ) {
             handleStoreSelectionInvalidated();
             return null;
           }
           var holdForManualSelection = isManualSelectionPending(data);
           state.recoveryInProgress = false;
           state.disconnected = false;
+          state.pausedKeepalive = false;
           state.disconnectReason = "";
           state.lastResponse = data;
           state.lastSuccessAt = data.server_time || new Date().toISOString();
+          var serverMs = parseTimestampMs(data.server_time);
+          if (isFinite(serverMs)) {
+            state.serverClockOffsetMs = serverMs - Date.now();
+          }
           if (holdForManualSelection || data.selection_required || !data.active_store || !data.active_store.token) {
             state.selectedStoreToken = null;
             state.selectedRunId = null;
+            closeDialog(false);
           } else {
+            var prevToken = state.selectedStoreToken;
             state.selectedStoreToken = data.active_store.token;
+            if (prevToken && prevToken !== state.selectedStoreToken) {
+              state.detailButtonModes = {};
+              closeDialog(false);
+            }
           }
-          setRefreshBadge("live", "实时刷新（2.5秒）");
           renderAll();
           return null;
         });
@@ -1343,7 +2617,9 @@ html, body {
         state.activeRequestSeq = 0;
         state.abortController = null;
         state.recoveryInProgress = false;
-        markDisconnected("本地看板服务已停止或连接中断（可能因页面长时间后台冻结或空闲满 60 秒自动退出）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。");
+        markDisconnected(
+          "本地看板服务已停止或连接中断（可能因页面长时间后台冻结或空闲满 60 秒自动退出）。当前展示为上次缓存画面，并非实时状态，请重新双击 Open-Monitor 脚本或重新运行 pairtern monitor。"
+        );
       });
   }
 
@@ -1354,12 +2630,14 @@ html, body {
           throw new Error("HTTP " + res.status);
         }
         state.disconnected = false;
-        setRefreshBadge("paused", "隐藏保活中（暂停全量扫描）");
+        state.pausedKeepalive = true;
+        renderClockAndIndicators(state.lastResponse, getCurrentFocusedRun());
       })
       .catch(function () {
         state.disconnected = true;
-        state.disconnectReason = "页面在后台期间本地看板服务已退出或连接断开，请重新双击入口打开以查看实时状态。";
-        setRefreshBadge("disconnected", "服务已退出 · 请重开");
+        state.pausedKeepalive = false;
+        state.disconnectReason =
+          "页面在后台期间本地看板服务已退出或连接断开，当前画面并非实时状态，请重新双击入口打开以查看实时状态。";
         renderAll();
       });
   }
@@ -1373,22 +2651,31 @@ html, body {
       clearInterval(state.keepaliveTimer);
       state.keepaliveTimer = null;
     }
+    if (state.clockTimer !== null) {
+      clearInterval(state.clockTimer);
+      state.clockTimer = null;
+    }
   }
 
   function syncTimersForVisibility() {
     stopTimers();
     if (document.hidden) {
-      setRefreshBadge("paused", "页面隐藏 · 低频轻量保活");
+      state.pausedKeepalive = true;
+      renderClockAndIndicators(state.lastResponse, getCurrentFocusedRun());
       state.keepaliveTimer = setInterval(sendKeepalive, HIDDEN_KEEPALIVE_MS);
     } else {
+      state.pausedKeepalive = false;
+      tickClockAndElapsed();
       fetchSnapshot(true, false);
       state.pollTimer = setInterval(function () {
         fetchSnapshot(false, false);
       }, VISIBLE_POLL_MS);
+      state.clockTimer = setInterval(tickClockAndElapsed, CLOCK_TICK_MS);
     }
   }
 
   function selectKnownStore(token) {
+    closeDialog(false);
     state.selectionNotice = "";
     state.awaitingManualSelection = false;
     state.recoveryInProgress = false;
@@ -1396,71 +2683,182 @@ html, body {
     state.selectedRunId = null;
     state.followLatest = true;
     state.lastResponse = null;
+    state.detailButtonModes = {};
     clearWorkspaceDom();
     fetchSnapshot(true, false);
   }
 
-  function renderTopBar(data, focusedRun) {
-    var pendingManual = isManualSelectionPending(data);
-    var actorPill = document.getElementById("actorPairPill");
-    if (focusedRun && (focusedRun.orchestrator || focusedRun.executor)) {
-      actorPill.textContent = "主控 " + formatActor(focusedRun.orchestrator) + " × 执行 " + formatActor(focusedRun.executor);
-    } else if (data && (data.selection_required || pendingManual)) {
-      actorPill.textContent = "主控与执行端：请选择存储根";
+  function resolveFocusedRun(runs) {
+    if (!Array.isArray(runs) || runs.length === 0) {
+      if (state.selectedRunId !== null) {
+        closeDialog(false);
+      }
+      state.selectedRunId = null;
+      return null;
+    }
+    var prevId = state.selectedRunId;
+    var chosen = null;
+    if (state.followLatest) {
+      chosen = runs[0];
     } else {
-      actorPill.textContent = "主控与执行端：待观测（厂商中性）";
-    }
-
-    var bindLabel = document.getElementById("bindingModeLabel");
-    var pathSpan = document.getElementById("activeRootPath");
-    var selector = document.getElementById("storeSelector");
-
-    if (!data) {
-      bindLabel.textContent = state.selectionNotice ? "未选择存储根" : "存储根";
-      pathSpan.textContent = state.selectionNotice ? "已清空失效选择，正在刷新..." : "连接中...";
-      selector.classList.add("hidden");
-      return;
-    }
-
-    if (pendingManual) {
-      bindLabel.textContent = "未选择存储根";
-      pathSpan.textContent = "请重新选择要查看的存储根";
-      selector.classList.add("hidden");
-      return;
-    }
-
-    if (data.store_binding_mode === "explicit") {
-      bindLabel.textContent = "显式绑定根";
-      pathSpan.textContent = data.active_store ? data.active_store.path_display : "已绑定";
-      selector.classList.add("hidden");
-      return;
-    }
-
-    bindLabel.textContent = data.active_store ? "当前存储根" : "未选择存储根";
-    pathSpan.textContent = data.active_store ? data.active_store.path_display : "当前目录无 .pairtern 存储";
-
-    var stores = Array.isArray(data.known_stores) ? data.known_stores : [];
-    if (stores.length > 0 && !data.selection_required) {
-      clearNode(selector);
-      var placeholder = el("option", "", "切换已知存储根...");
-      placeholder.value = "";
-      selector.appendChild(placeholder);
-      stores.forEach(function (st) {
-        var opt = el("option", "", st.label + " — " + st.path_display);
-        opt.value = st.token;
-        if (data.active_store && data.active_store.token === st.token) {
-          opt.selected = true;
+      for (var i = 0; i < runs.length; i++) {
+        if (runs[i].run_id === state.selectedRunId) {
+          chosen = runs[i];
+          break;
         }
-        selector.appendChild(opt);
-      });
-      selector.classList.remove("hidden");
-    } else {
-      selector.classList.add("hidden");
+      }
+      if (!chosen) {
+        chosen = runs[0];
+      }
+    }
+    state.selectedRunId = chosen.run_id;
+    if (prevId && prevId !== chosen.run_id) {
+      state.detailButtonModes = {};
+      closeDialog(false);
+    }
+    return chosen;
+  }
+
+  function getCurrentFocusedRun() {
+    var data = state.lastResponse;
+    if (!data || !data.snapshot || !Array.isArray(data.snapshot.runs)) {
+      return null;
+    }
+    for (var i = 0; i < data.snapshot.runs.length; i++) {
+      if (data.snapshot.runs[i].run_id === state.selectedRunId) {
+        return data.snapshot.runs[i];
+      }
+    }
+    return data.snapshot.runs.length > 0 ? data.snapshot.runs[0] : null;
+  }
+
+  function tickClockAndElapsed() {
+    var clockEl = $("clock");
+    if (clockEl) {
+      clockEl.textContent = formatLocalTime(Date.now());
+      clockEl.title = "本地时区：" + getLocalTimeZone();
+    }
+    var data = state.lastResponse;
+    if (!data || !data.snapshot || isManualSelectionPending(data) || data.selection_required) {
+      return;
+    }
+    var run = getCurrentFocusedRun();
+    if (!run) {
+      return;
+    }
+    var durNode = $("statDuration");
+    if (durNode) {
+      renderDurationInto(durNode, computeElapsedSecs(run, data.snapshot));
     }
   }
 
+  function renderClockAndIndicators(data, focusedRun) {
+    var dot = $("liveDot");
+    var tag = $("modeTag");
+    if (dot) {
+      dot.className = "live-dot" + (state.disconnected ? " disconnected" : state.pausedKeepalive ? " paused" : "");
+      dot.title = state.disconnected
+        ? "本地看板服务已断开（非实时）"
+        : state.pausedKeepalive
+        ? "页面隐藏 · 后台轻量保活中"
+        : "实时刷新（2.5 秒）";
+    }
+    if (!tag) {
+      return;
+    }
+    tag.className = "mode-tag hidden";
+    tag.textContent = "";
+    if (state.disconnected) {
+      tag.textContent = "非实时";
+      tag.className = "mode-tag tag-danger";
+      tag.title = "连接已断开，当前为上次缓存画面";
+    } else if (state.pausedKeepalive) {
+      tag.textContent = "后台保活";
+      tag.className = "mode-tag tag-warn";
+    } else if (focusedRun && focusedRun.source === "simulation") {
+      tag.textContent = "离线模拟";
+      tag.className = "mode-tag";
+      tag.title = "当前任务为本地离线模拟演练记录";
+    } else if (focusedRun && focusedRun.sidecar_degraded) {
+      tag.textContent = "实时记录受限";
+      tag.className = "mode-tag tag-warn";
+      tag.title = "实时过程记录不完整，当前以正式任务记录为准";
+    }
+  }
+
+  function renderTopBar(data, focusedRun) {
+    var pendingManual = isManualSelectionPending(data);
+    var pair = $("actorPair");
+    clearNode(pair);
+    if (focusedRun) {
+      var leftActor = getActorName(
+        focusedRun.orchestrator,
+        focusedRun.source === "simulation" ? "离线模拟" : "未知编排端"
+      );
+      var rightActor = getActorName(
+        focusedRun.executor,
+        focusedRun.source === "simulation" ? "规则演练" : "未知执行端"
+      );
+      var leftSpan = el("span", "pair-actor", leftActor);
+      leftSpan.title = leftActor;
+      var rightSpan = el("span", "pair-actor", rightActor);
+      rightSpan.title = rightActor;
+      pair.appendChild(leftSpan);
+      pair.appendChild(cloneIcon("arrow"));
+      pair.appendChild(rightSpan);
+    } else if (data && (data.selection_required || pendingManual)) {
+      pair.appendChild(el("span", "pair-actor", "请选择存储根"));
+    } else {
+      pair.appendChild(el("span", "pair-actor", "等待任务观测"));
+    }
+
+    var badge = $("rootBadge");
+    var selector = $("storeSelector");
+    badge.classList.add("hidden");
+    selector.classList.add("hidden");
+
+    if (data && !pendingManual) {
+      if (data.store_binding_mode === "explicit") {
+        var expLabel = data.active_store ? data.active_store.label : "指定目录";
+        badge.textContent = "指定目录 · " + cleanText(expLabel);
+        badge.title = data.active_store ? cleanText(data.active_store.path_display) : "指定任务目录";
+        badge.classList.remove("hidden");
+      } else {
+        var stores = Array.isArray(data.known_stores) ? data.known_stores : [];
+        if (stores.length > 0 && !data.selection_required) {
+          clearNode(selector);
+          var hasActive = false;
+          stores.forEach(function (st) {
+            var opt = document.createElement("option");
+            opt.value = st.token;
+            opt.textContent = cleanText(st.label + " — " + st.path_display);
+            if (data.active_store && data.active_store.token === st.token) {
+              opt.selected = true;
+              hasActive = true;
+            }
+            selector.appendChild(opt);
+          });
+          if (!hasActive && data.active_store && data.active_store.token) {
+            var cwdOpt = document.createElement("option");
+            cwdOpt.value = data.active_store.token;
+            cwdOpt.textContent = cleanText(data.active_store.label + "（当前目录）");
+            cwdOpt.selected = true;
+            selector.insertBefore(cwdOpt, selector.firstChild);
+          }
+          selector.classList.remove("hidden");
+        } else if (data.active_store && !data.selection_required) {
+          badge.textContent = "当前目录 · " + cleanText(data.active_store.label);
+          badge.title = cleanText(data.active_store.path_display);
+          badge.classList.remove("hidden");
+        }
+      }
+    }
+
+    renderClockAndIndicators(data, focusedRun);
+  }
+
   function renderBanners(data) {
-    var container = document.getElementById("banners");
+    var container = $("banners");
     clearNode(container);
     var count = 0;
 
@@ -1482,7 +2880,9 @@ html, body {
 
     if (data && data.known_stores_degraded) {
       var deg = el("div", "banner banner-warn");
-      deg.appendChild(el("span", "", "提示：known_stores.json 中存在无效或损坏条目，已按只读安全策略跳过并降级。"));
+      deg.appendChild(
+        el("span", "", "提示：部分已登记目录记录无效或损坏，已按安全策略跳过。")
+      );
       container.appendChild(deg);
       count++;
     }
@@ -1491,20 +2891,42 @@ html, body {
       var snap = data.snapshot;
       if (snap.has_inconsistent) {
         var inc = el("div", "banner banner-danger");
-        inc.appendChild(el("strong", "", "检测到正式协议记录不一致"));
-        inc.appendChild(el("span", "", "请人工核查 .pairtern/runs 下的正式记录；本看板严格只读，不提供自动修复或清锁。"));
+        inc.appendChild(el("strong", "", "检测到任务记录异常"));
+        inc.appendChild(
+          el("span", "", "部分正式记录不一致，请人工核查；本看板严格只读，不会自动修改。")
+        );
         container.appendChild(inc);
         count++;
       }
       if (snap.truncated) {
         var trunc = el("div", "banner banner-info");
-        trunc.appendChild(el("span", "", "任务数量较多：共 " + snap.total_runs + " 条，已优先展示最近 " + snap.runs.length + " 条（含活跃待办，省略 " + snap.omitted_runs + " 条历史记录）。"));
+        trunc.appendChild(
+          el(
+            "span",
+            "",
+            "任务数量较多：共 " +
+              snap.total_runs +
+              " 条，已优先展示最近 " +
+              snap.runs.length +
+              " 条（含活跃待办，省略 " +
+              snap.omitted_runs +
+              " 条历史记录）。"
+          )
+        );
         container.appendChild(trunc);
         count++;
       }
       if (snap.last_preflight_error) {
         var pe = snap.last_preflight_error;
-        var peText = "近期预检失败提示 [" + pe.at + "] 模式=" + pe.mode + " 诊断码=" + pe.diagnostic_code + (pe.label ? " 标签=" + pe.label : "");
+        var peReason = PREFLIGHT_DIAGNOSTIC_ZH[pe.diagnostic_code] || "启动前检查未通过";
+        var peText =
+          "近期启动前检查未通过（" +
+          formatLocalDateTime(pe.at) +
+          " · " +
+          (MODE_LABELS[pe.mode] || "常规任务") +
+          "）：" +
+          peReason +
+          (pe.label ? "（" + pe.label + "）" : "");
         var peBox = el("div", "banner banner-warn");
         peBox.appendChild(el("span", "", peText));
         container.appendChild(peBox);
@@ -1520,10 +2942,10 @@ html, body {
   }
 
   function renderStorePicker(data) {
-    var picker = document.getElementById("storePickerView");
+    var picker = $("storePickerView");
     clearNode(picker);
     picker.classList.remove("hidden");
-    document.getElementById("workspaceView").classList.add("hidden");
+    $("workspaceView").classList.add("hidden");
 
     var pendingManual = isManualSelectionPending(data);
     var stores = Array.isArray(data.known_stores) ? data.known_stores.slice() : [];
@@ -1544,24 +2966,27 @@ html, body {
     }
 
     if (stores.length > 0) {
-      picker.appendChild(el("h2", "center-title", "请选择要查看的 PairTern 存储根"));
+      picker.appendChild(el("h2", "picker-title", "请选择要查看的 PairTern 存储根"));
       var pickerDesc = pendingManual
         ? "此前选中的存储根已失效。为避免自动切换到其他存储根并展示无关任务，已清空旧视图；请明确选择下方存储根后再读取其任务记录。"
-        : "当前启动目录未检测到 .pairtern/ 存储。以下为近期由显式 --store-root 真实派发登记的本地存储根；为避免多根混选，看板仅在您明确选择后读取该根目录。";
-      picker.appendChild(el("p", "center-desc", pickerDesc));
+        : "当前启动目录未检测到 .pairtern/ 存储。以下为近期登记的本地存储根；为避免多根混选，看板仅在您明确选择后读取该根目录。";
+      picker.appendChild(el("p", "picker-desc", pickerDesc));
+
       var list = el("div", "store-list");
       stores.forEach(function (st) {
         var card = el("div", "store-card");
         var info = el("div", "store-card-info");
-        info.appendChild(el("div", "store-card-label", st.label + (st.has_store_dir ? "" : "（尚未建档）")));
+        info.appendChild(
+          el("div", "store-card-label", st.label + (st.has_store_dir ? "" : "（尚未建档）"))
+        );
         info.appendChild(el("div", "store-card-path", st.path_display));
         var metaText = st.is_cwd_candidate
           ? "来源：当前启动目录（自动检测到 .pairtern/，需主动选择后读取）"
-          : "最近登记时间：" + st.last_seen_at;
+          : "最近登记时间：" + formatLocalDateTime(st.last_seen_at);
         info.appendChild(el("div", "store-card-meta", metaText));
         card.appendChild(info);
 
-        var btn = el("button", "btn btn-primary", "查看此存储根");
+        var btn = el("button", "picker-btn", "查看此存储根");
         btn.type = "button";
         btn.addEventListener("click", function () {
           selectKnownStore(st.token);
@@ -1571,9 +2996,15 @@ html, body {
       });
       picker.appendChild(list);
     } else {
-      picker.appendChild(el("h2", "center-title", "暂无可观测的 PairTern 存储"));
-      picker.appendChild(el("p", "center-desc", "当前目录没有 .pairtern/ 存储，且暂未发现已登记的显式存储根。当您通过 --store-root 发起新的真实任务（develop / bundle / worktree）并在正式建档后，本页面刷新即可发现并供您选择；您也可以直接使用 --store-root <目录> monitor 启动看板。"));
-      var refreshBtn = el("button", "btn btn-primary", "立即刷新列表");
+      picker.appendChild(el("h2", "picker-title", "暂无可观测的 PairTern 存储"));
+      picker.appendChild(
+        el(
+          "p",
+          "picker-desc",
+          "当前目录没有 .pairtern/ 存储，且暂未发现已登记的显式存储根。发起新的真实任务并在正式建档后，本页面刷新即可发现并供您选择；您也可以直接使用 --store-root <目录> monitor 启动看板。"
+        )
+      );
+      var refreshBtn = el("button", "picker-btn", "立即刷新列表");
       refreshBtn.type = "button";
       refreshBtn.addEventListener("click", function () {
         fetchSnapshot(true, false);
@@ -1582,352 +3013,1257 @@ html, body {
     }
   }
 
-  function resolveFocusedRun(runs) {
-    if (!runs || runs.length === 0) {
-      state.selectedRunId = null;
-      return null;
-    }
-    if (state.followLatest) {
-      state.selectedRunId = runs[0].run_id;
-      return runs[0];
-    }
-    for (var i = 0; i < runs.length; i++) {
-      if (runs[i].run_id === state.selectedRunId) {
-        return runs[i];
-      }
-    }
-    state.selectedRunId = runs[0].run_id;
-    return runs[0];
-  }
+  function renderTaskDropdown(snap, focusedRun) {
+    var picker = $("taskPicker");
+    var labelEl = $("taskLabel");
+    var timeEl = $("taskTime");
+    clearNode(picker);
 
-  function renderRunList(snap, focusedRun) {
-    var followBtn = document.getElementById("followLatestBtn");
-    followBtn.textContent = state.followLatest ? "跟随最新：开" : "跟随最新：关";
-    followBtn.className = state.followLatest ? "btn btn-active" : "btn";
-
-    var counts = document.getElementById("sidebarCounts");
-    clearNode(counts);
-    counts.appendChild(el("span", "count-chip", "待办 " + snap.pending_runs));
-    counts.appendChild(el("span", "count-chip", "已完成 " + snap.completed_runs));
-    counts.appendChild(el("span", "count-chip", "总计 " + snap.total_runs));
-
-    var list = document.getElementById("runList");
-    clearNode(list);
-
-    if (!snap.runs || snap.runs.length === 0) {
-      list.appendChild(el("div", "empty-hint", snap.store_exists ? "当前存储根暂无任务记录（严格零写入）。" : "存储目录尚未创建（严格零写入）。"));
+    var runs = Array.isArray(snap.runs) ? snap.runs : [];
+    if (runs.length === 0) {
+      picker.disabled = true;
+      var emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = snap.store_exists ? "暂无任务记录" : "存储目录尚未创建";
+      picker.appendChild(emptyOpt);
+      labelEl.textContent = snap.store_exists
+        ? "当前存储根暂无任务记录（严格零写入）"
+        : "存储目录尚未创建（严格零写入）";
+      labelEl.title = labelEl.textContent;
+      timeEl.textContent = "";
       return;
     }
 
-    snap.runs.forEach(function (run) {
-      var item = el("button", "run-item" + (focusedRun && focusedRun.run_id === run.run_id ? " selected" : ""));
-      item.type = "button";
-      item.addEventListener("click", function () {
-        state.selectedRunId = run.run_id;
-        state.followLatest = false;
-        renderAll();
+    picker.disabled = false;
+    var codeCounts = {};
+    runs.forEach(function (r) {
+      if (r.task_code) {
+        codeCounts[r.task_code] = (codeCounts[r.task_code] || 0) + 1;
+      }
+    });
+
+    runs.forEach(function (r) {
+      var opt = document.createElement("option");
+      opt.value = r.run_id;
+      var vis = getStatusVisual(r);
+      var baseName = getTaskPrimaryLabel(r);
+      if (r.task_code && codeCounts[r.task_code] > 1) {
+        baseName += " (#" + shortRunId(r.run_id) + ")";
+      }
+      var parts = [baseName];
+      if (r.task_title) {
+        var t = cleanText(r.task_title);
+        parts.push(t.length > 26 ? t.slice(0, 26) + "…" : t);
+      }
+      parts.push(vis.title);
+      parts.push(formatLocalDateTime(r.created_at));
+      opt.textContent = parts.join(" · ");
+      if (focusedRun && focusedRun.run_id === r.run_id) {
+        opt.selected = true;
+      }
+      picker.appendChild(opt);
+    });
+
+    if (focusedRun) {
+      var primary = getTaskPrimaryLabel(focusedRun);
+      if (focusedRun.task_code && codeCounts[focusedRun.task_code] > 1) {
+        primary += " (#" + shortRunId(focusedRun.run_id) + ")";
+      }
+      labelEl.textContent = primary;
+      labelEl.title = primary + (focusedRun.task_title ? " — " + cleanText(focusedRun.task_title) : "");
+      timeEl.textContent = formatLocalDateTime(focusedRun.created_at);
+      timeEl.title = focusedRun.created_at ? "开始时间：" + formatLocalDateTime(focusedRun.created_at) : "";
+    }
+  }
+
+  function renderHeroAndTrack(run) {
+    var shell = $("appShell");
+    var heading = $("statusHeading");
+    var chip = $("statusChip");
+    var modelName = $("modelName");
+    var modelBox = $("modelBox");
+    var goalText = $("goalText");
+    var track = $("stageTrack");
+
+    clearNode(heading);
+    clearNode(track);
+
+    if (!run) {
+      shell.className = "app-shell theme-neutral";
+      var emptySym = el("span", "symbol");
+      emptySym.appendChild(cloneIcon("layers"));
+      heading.appendChild(emptySym);
+      heading.appendChild(document.createTextNode("等待新任务"));
+      chip.textContent = "只读待命";
+      chip.classList.remove("hidden");
+      modelName.textContent = "未指定";
+      modelBox.title = "暂无任务";
+      goalText.textContent = "当前存储根尚未记录任务，看板保持只读，不会创建任何文件。";
+      goalText.title = goalText.textContent;
+      PHASES.forEach(function (name, i) {
+        if (i > 0) {
+          track.appendChild(el("em", ""));
+        }
+        var step = el("div", "step");
+        step.appendChild(el("i", "", String(i + 1)));
+        step.appendChild(document.createTextNode(name));
+        track.appendChild(step);
       });
+      return;
+    }
 
-      var top = el("div", "run-item-top");
-      top.appendChild(el("span", "run-id-mono", run.run_id));
-      var sm = STATUS_META[run.display_status] || { label: run.display_status, tone: "tone-neutral" };
-      top.appendChild(el("span", "badge " + sm.tone, sm.label));
-      item.appendChild(top);
+    var vis = getStatusVisual(run);
+    shell.className = "app-shell " + vis.theme;
 
-      var meta = el("div", "run-item-meta");
-      meta.appendChild(el("span", "", "模式：" + (MODE_LABELS[run.mode] || run.mode)));
-      if (run.orchestrator || run.executor) {
-        meta.appendChild(el("span", "", formatActor(run.orchestrator) + " → " + formatActor(run.executor)));
+    var sym = el("span", "symbol");
+    sym.appendChild(cloneIcon(vis.icon));
+    heading.appendChild(sym);
+    heading.appendChild(document.createTextNode(vis.title));
+
+    if (vis.chip) {
+      chip.textContent = vis.chip;
+      chip.classList.remove("hidden");
+    } else {
+      chip.textContent = "";
+      chip.classList.add("hidden");
+    }
+
+    var model = getExecutorModel(run);
+    modelName.textContent = model ? model : "未指定";
+    modelBox.title = model ? "指定执行模型：" + model : "当前任务未记录指定执行模型（未知不猜测）";
+
+    var goal = getTaskGoalLabel(run);
+    goalText.textContent = goal;
+    goalText.title = goal;
+
+    PHASES.forEach(function (name, i) {
+      if (i > 0) {
+        var lineOn = vis.phaseMark !== "error" && i <= vis.phase;
+        track.appendChild(el("em", lineOn ? "on" : ""));
       }
-      if (run.created_at) {
-        meta.appendChild(el("span", "", run.created_at));
+      var cls = "step";
+      if (vis.phaseMark === "error") {
+        cls += i === 4 ? " now" : "";
+      } else if (i < vis.phase || (i === 4 && vis.phase === 4 && vis.phaseMark === "done")) {
+        cls += " done";
+      } else if (i === vis.phase) {
+        cls += " now";
       }
-      if (run.sidecar_degraded) {
-        meta.appendChild(el("span", "", "⚠ 侧车降级"));
+      var step = el("div", cls);
+      var dot = el("i", "");
+      if (vis.phaseMark === "error" && i === 4) {
+        dot.textContent = "!";
+      } else if (i < vis.phase || (i === 4 && vis.phase === 4 && vis.phaseMark === "done")) {
+        dot.appendChild(cloneIcon("check"));
+      } else if (i === vis.phase && vis.phaseMark === "fail") {
+        dot.textContent = "!";
+      } else if (i === vis.phase && vis.phaseMark === "unknown") {
+        dot.textContent = "?";
+      } else {
+        dot.textContent = String(i + 1);
       }
-      if (run.issue_count > 0) {
-        meta.appendChild(el("span", "", "⚠ 异常 " + run.issue_count));
-      }
-      item.appendChild(meta);
-      list.appendChild(item);
+      step.appendChild(dot);
+      step.appendChild(document.createTextNode(name));
+      track.appendChild(step);
     });
   }
 
-  function appendKv(parent, key, val) {
+  function renderStats(snap, run) {
+    var startEl = $("statStart");
+    var durLabelEl = $("statDurationLabel");
+    var durEl = $("statDuration");
+    var stepsEl = $("statSteps");
+    var lastEl = $("statLastActivity");
+
+    if (!run) {
+      startEl.textContent = "—";
+      startEl.title = "";
+      durLabelEl.textContent = "已用时间";
+      durEl.textContent = "—";
+      stepsEl.textContent = "0 步";
+      stepsEl.title = "";
+      lastEl.textContent = "—";
+      lastEl.title = "";
+      return;
+    }
+
+    startEl.textContent = formatLocalTime(run.created_at);
+    startEl.title = run.created_at ? "本地时间：" + formatLocalDateTime(run.created_at) : "开始时间缺失";
+
+    durLabelEl.textContent = isEndedRun(run) ? "总用时" : "已用时间";
+    renderDurationInto(durEl, computeElapsedSecs(run, snap));
+
+    clearNode(stepsEl);
+    var obsSteps = typeof run.observed_steps === "number" && isFinite(run.observed_steps) ? run.observed_steps : 0;
+    stepsEl.appendChild(document.createTextNode(String(obsSteps)));
+    stepsEl.appendChild(el("small", "", "步"));
+    stepsEl.title = run.active_step
+      ? "当前步骤：" + formatStandardizedSummary("agent", run.active_step, null, null)
+      : "仅统计已观测到的执行步骤，不估算进度百分比";
+
+    var latestIso = getLatestActivityIso(run);
+    lastEl.textContent = formatLocalTime(latestIso);
+    lastEl.title = latestIso ? "最近活动：" + formatLocalDateTime(latestIso) : "暂无活动时间";
+  }
+
+  function renderTimeline(run) {
+    var list = $("timeline");
+    var allBtn = $("allLogBtn");
+    clearNode(list);
+
+    if (!run) {
+      allBtn.disabled = true;
+      list.appendChild(el("li", "timeline-empty", "暂无任务活动"));
+      return;
+    }
+    allBtn.disabled = false;
+
+    var events = Array.isArray(run.recent_events) ? run.recent_events : [];
+    if (events.length === 0) {
+      var emptyMsg =
+        run.source === "simulation"
+          ? "离线模拟任务无实时过程记录，可点“全部记录”查看各阶段时间"
+          : run.source === "formal_only"
+          ? "该历史任务无实时过程记录，可点“全部记录”查看各阶段时间"
+          : "暂未收到实时过程记录，可点“全部记录”查看各阶段时间";
+      list.appendChild(el("li", "timeline-empty", emptyMsg));
+      return;
+    }
+
+    var recentSix = events.slice(-6).reverse();
+    recentSix.forEach(function (ev, idx) {
+      var li = el("li", idx === 0 ? "latest-item" : "");
+      var t = el("time", "", formatLocalTime(ev.at));
+      t.title = formatLocalDateTime(ev.at);
+      li.appendChild(t);
+      li.appendChild(el("i", ""));
+      var text = formatEventLine(ev);
+      var span = el("span", "", text);
+      span.title = text;
+      li.appendChild(span);
+      list.appendChild(li);
+    });
+  }
+
+  function detailCacheKey(token, runId, kind) {
+    return String(token || "") + "\0" + String(runId || "") + "\0" + String(kind || "");
+  }
+
+  function runDetailFingerprint(run) {
+    if (!run) {
+      return "";
+    }
+    var ds = run.delivery_summary;
+    return [
+      run.formal_state || "",
+      run.display_status || "",
+      run.delivery_outcome || "",
+      run.resolution_decision || "",
+      run.delivered_at || "",
+      run.resolved_at || "",
+      run.acknowledged_at || "",
+      run.updated_at || "",
+      run.sidecar_degraded ? "1" : "0",
+      ds ? (ds.verified ? "1" : "0") : "",
+      ds && typeof ds.changed_file_count === "number" ? String(ds.changed_file_count) : ""
+    ].join("|");
+  }
+
+  function getFreshRememberedDetail(token, run, kind) {
+    var key = detailCacheKey(token, run.run_id, kind);
+    var entry = state.detailButtonModes[key];
+    if (!entry || typeof entry !== "object") {
+      return null;
+    }
+    var nowMs = Date.now();
+    if (
+      entry.fingerprint !== runDetailFingerprint(run) ||
+      !isFinite(entry.observedAt) ||
+      nowMs - entry.observedAt > DETAIL_LABEL_TTL_MS ||
+      nowMs < entry.observedAt
+    ) {
+      delete state.detailButtonModes[key];
+      return null;
+    }
+    return entry;
+  }
+
+  function formatDisplaySourceSub(entry, fallbackPrefix) {
+    var by = entry && entry.preparedBy ? cleanText(entry.preparedBy).trim() : "";
+    var copyLabel = by && by.length <= 12 ? "展示版 · " + by : "非权威展示版";
+    return fallbackPrefix ? fallbackPrefix + " · 展示版" : copyLabel;
+  }
+
+  function computeDocRowSpec(run, kind) {
+    var orch = getActorName(run.orchestrator, "编排端");
+    var exec = getActorName(run.executor, "执行端");
+    var token =
+      state.selectedStoreToken ||
+      (state.lastResponse && state.lastResponse.active_store ? state.lastResponse.active_store.token : "");
+    var remembered = getFreshRememberedDetail(token, run, kind);
+
+    if (kind === "task") {
+      var title = orch === "编排端" ? "任务单" : orch + " 任务单";
+      if (run.formal_state === "inconsistent") {
+        return { icon: "file", title: title, sub: "记录异常", btn: "记录异常", disabled: true, reason: "任务记录不一致，暂不可查看" };
+      }
+      if (remembered && remembered.contentType === "full_text") {
+        var tBy = remembered.preparedBy ? "（来源：" + remembered.preparedBy + "）" : "";
+        return {
+          icon: "file",
+          title: title,
+          sub: formatDisplaySourceSub(remembered, ""),
+          btn: "查看正文",
+          disabled: false,
+          reason: "已确认包含非权威展示正文" + tBy + "，点击查看"
+        };
+      }
+      if (remembered && remembered.contentType === "summary") {
+        var tSumSub = remembered.displayCopyState === "fallback_invalid" ? "摘要回退" : "只读摘要";
+        return {
+          icon: "file",
+          title: title,
+          sub: tSumSub,
+          btn: "查看摘要",
+          disabled: false,
+          reason:
+            remembered.displayCopyState === "fallback_invalid"
+              ? "展示副本未通过核验，已回退为只读摘要，点击查看"
+              : "当前无独立展示正文，点击查看只读摘要"
+        };
+      }
+      if (remembered && remembered.contentType === "unavailable") {
+        var tUnavailSub = DETAIL_UNAVAILABLE_SUB_ZH[remembered.stateCode] || "暂不可用";
+        var tUnavailReason = DETAIL_STATE_ZH[remembered.stateCode] || "当前暂不可用";
+        return {
+          icon: "file",
+          title: title,
+          sub: tUnavailSub,
+          btn: "暂不可用",
+          disabled: false,
+          reason: tUnavailReason + "（点击查看原因或重试）"
+        };
+      }
+      return { icon: "file", title: title, sub: "", btn: "查看详情", disabled: false, reason: "点击读取任务详情（展示正文或只读摘要）" };
+    }
+
+    if (kind === "delivery") {
+      var dTitle = exec === "执行端" ? "执行交付" : exec + " 交付";
+      if (run.formal_state === "inconsistent") {
+        return { icon: "box", title: dTitle, sub: "记录异常", btn: "记录异常", disabled: true, reason: "任务记录不一致，交付详情不可用" };
+      }
+      if (run.formal_state === "created") {
+        return { icon: "box", title: dTitle, sub: "尚未交付", btn: "等待交付", disabled: true, reason: "任务尚未提交正式交付" };
+      }
+      if (run.delivery_summary && !run.delivery_summary.verified) {
+        return { icon: "box", title: dTitle, sub: "核验失败", btn: "查看原因", disabled: false, reason: "交付产物缺失或核验失败，点击查看原因" };
+      }
+      var dBaseSub = run.delivery_outcome === "failure" ? "交付失败" : "";
+      if (remembered && remembered.contentType === "full_text") {
+        var dBy = remembered.preparedBy ? "（来源：" + remembered.preparedBy + "）" : "";
+        return {
+          icon: "box",
+          title: dTitle,
+          sub: formatDisplaySourceSub(remembered, dBaseSub),
+          btn: "查看正文",
+          disabled: false,
+          reason: "已确认包含非权威展示正文" + dBy + "，点击查看"
+        };
+      }
+      if (remembered && remembered.contentType === "summary") {
+        var dSumSub = dBaseSub || (remembered.displayCopyState === "fallback_invalid" ? "摘要回退" : "只读摘要");
+        return {
+          icon: "box",
+          title: dTitle,
+          sub: dSumSub,
+          btn: "查看摘要",
+          disabled: false,
+          reason:
+            remembered.displayCopyState === "fallback_invalid"
+              ? "展示副本未通过核验，已回退为只读摘要，点击查看"
+              : "当前无独立展示正文，点击查看交付只读摘要"
+        };
+      }
+      if (remembered && remembered.contentType === "unavailable") {
+        var dUnavailSub = DETAIL_UNAVAILABLE_SUB_ZH[remembered.stateCode] || "暂不可用";
+        var dUnavailReason = DETAIL_STATE_ZH[remembered.stateCode] || "当前暂不可用";
+        return {
+          icon: "box",
+          title: dTitle,
+          sub: dUnavailSub,
+          btn: "暂不可用",
+          disabled: false,
+          reason: dUnavailReason + "（点击查看原因或重试）"
+        };
+      }
+      return { icon: "box", title: dTitle, sub: dBaseSub, btn: "查看详情", disabled: false, reason: "点击读取交付详情（展示正文或只读摘要）" };
+    }
+
+    if (kind === "files") {
+      if (run.formal_state === "inconsistent") {
+        return { icon: "code", title: "文件变更", sub: "记录异常", btn: "记录异常", disabled: true, reason: "任务记录不一致，文件清单不可用" };
+      }
+      if (run.formal_state === "created") {
+        return { icon: "code", title: "文件变更", sub: "尚未交付", btn: "等待交付", disabled: true, reason: "任务尚未提交正式交付" };
+      }
+      if (run.delivery_outcome === "failure") {
+        return { icon: "code", title: "文件变更", sub: "无清单", btn: "交付失败", disabled: true, reason: "交付失败，无已核验变更文件清单" };
+      }
+      if (run.delivery_summary && !run.delivery_summary.verified) {
+        return { icon: "code", title: "文件变更", sub: "核验失败", btn: "查看原因", disabled: false, reason: "交付产物未通过核验，点击查看原因" };
+      }
+      var hasCount = run.delivery_summary && typeof run.delivery_summary.changed_file_count === "number";
+      if (run.mode === "simulation" || (!hasCount && (run.mode === "develop" || run.mode === "bundle"))) {
+        return { icon: "code", title: "文件变更", sub: "无清单", btn: "非工作树", disabled: true, reason: "当前模式不产生工作树变更文件清单" };
+      }
+      if (remembered && remembered.contentType === "unavailable") {
+        var fUnavailSub = DETAIL_UNAVAILABLE_SUB_ZH[remembered.stateCode] || "暂不可用";
+        var fUnavailReason = DETAIL_STATE_ZH[remembered.stateCode] || "当前文件清单暂不可用";
+        return {
+          icon: "code",
+          title: "文件变更",
+          sub: fUnavailSub,
+          btn: "暂不可用",
+          disabled: false,
+          reason: fUnavailReason + "（点击查看原因或重试）"
+        };
+      }
+      var fSub = hasCount ? run.delivery_summary.changed_file_count + " 个文件" : "";
+      return { icon: "code", title: "文件变更", sub: fSub, btn: "查看清单", disabled: false, reason: "查看已核验的变更文件清单" };
+    }
+
+    var rTitle = orch === "编排端" ? "独立复核" : orch + " 复核";
+    if (run.formal_state === "inconsistent") {
+      return { icon: "review", title: rTitle, sub: "记录异常", btn: "记录异常", disabled: true, reason: "任务记录不一致，复核详情不可用" };
+    }
+    if (run.formal_state === "created") {
+      return { icon: "review", title: rTitle, sub: "尚未交付", btn: "等待交付", disabled: true, reason: "尚未交付，未进入复核阶段" };
+    }
+    var rBaseSub = "";
+    if (run.formal_state === "awaiting_review") {
+      rBaseSub = "等待复核";
+    } else if (run.formal_state === "awaiting_explanation") {
+      rBaseSub = "等待说明";
+    } else if (run.formal_state === "review_claimed") {
+      rBaseSub = "复核中";
+    } else if (run.formal_state === "explanation_claimed") {
+      rBaseSub = "说明中";
+    } else if (run.formal_state === "ack_pending") {
+      rBaseSub = "待确认";
+    }
+    if (remembered && remembered.contentType === "full_text") {
+      var rBy = remembered.preparedBy ? "（来源：" + remembered.preparedBy + "）" : "";
+      return {
+        icon: "review",
+        title: rTitle,
+        sub: formatDisplaySourceSub(remembered, rBaseSub),
+        btn: "查看正文",
+        disabled: false,
+        reason: "已确认包含非权威展示正文" + rBy + "，点击查看"
+      };
+    }
+    if (remembered && remembered.contentType === "summary") {
+      var rSumSub = rBaseSub || (remembered.displayCopyState === "fallback_invalid" ? "摘要回退" : "只读摘要");
+      return {
+        icon: "review",
+        title: rTitle,
+        sub: rSumSub,
+        btn: "查看摘要",
+        disabled: false,
+        reason:
+          remembered.displayCopyState === "fallback_invalid"
+            ? "展示副本未通过核验，已回退为只读摘要，点击查看"
+            : "当前无独立展示正文，点击查看复核只读摘要"
+      };
+    }
+    if (remembered && remembered.contentType === "unavailable") {
+      var rUnavailSub = DETAIL_UNAVAILABLE_SUB_ZH[remembered.stateCode] || "暂不可用";
+      var rUnavailReason = DETAIL_STATE_ZH[remembered.stateCode] || "当前复核详情暂不可用";
+      return {
+        icon: "review",
+        title: rTitle,
+        sub: rUnavailSub,
+        btn: "暂不可用",
+        disabled: false,
+        reason: rUnavailReason + "（点击查看原因或重试）"
+      };
+    }
+    return { icon: "review", title: rTitle, sub: rBaseSub, btn: "查看详情", disabled: false, reason: "点击读取复核详情（展示正文或只读摘要）" };
+  }
+
+  function renderDocs(run) {
+    var container = $("docs");
+    clearNode(container);
+    var kinds = ["task", "delivery", "files", "review"];
+    if (!run) {
+      var fallbackTitles = [
+        ["file", "任务单"],
+        ["box", "执行交付"],
+        ["code", "文件变更"],
+        ["review", "独立复核"]
+      ];
+      fallbackTitles.forEach(function (item) {
+        var row = el("div", "doc");
+        row.appendChild(cloneIcon(item[0]));
+        row.appendChild(el("b", "doc-title", item[1]));
+        var btn = el("button", "", "暂无任务");
+        btn.type = "button";
+        btn.disabled = true;
+        row.appendChild(btn);
+        container.appendChild(row);
+      });
+      return;
+    }
+
+    kinds.forEach(function (kind) {
+      var spec = computeDocRowSpec(run, kind);
+      var row = el("div", "doc");
+      row.appendChild(cloneIcon(spec.icon));
+      var titleEl = el("b", "doc-title", spec.title);
+      titleEl.title = spec.title;
+      row.appendChild(titleEl);
+      if (spec.sub) {
+        row.appendChild(el("small", "", spec.sub));
+      }
+      var btn = el("button", "", spec.btn);
+      btn.type = "button";
+      btn.disabled = spec.disabled;
+      btn.title = spec.reason;
+      btn.setAttribute("data-detail-kind", kind);
+      if (!spec.disabled) {
+        btn.addEventListener("click", function () {
+          openRemoteDetailModal(kind, spec.title, btn);
+        });
+      }
+      row.appendChild(btn);
+      container.appendChild(row);
+    });
+  }
+
+  function renderFooterControls(run) {
+    var techBtn = $("techDetailBtn");
+    techBtn.disabled = !run;
+
+    var footerNote = $("footerMeta");
+    if (state.disconnected) {
+      footerNote.textContent = "服务已退出 · 并非实时状态 · 请重新双击入口打开";
+    } else if (run && run.source === "simulation") {
+      footerNote.textContent = "离线模拟记录 · 纯本地只读 · 零 AI 轮询";
+    } else {
+      footerNote.textContent = "纯本地只读 · 零 AI 轮询 · 关闭窗口不影响后台任务";
+    }
+
+    var followBtn = $("followLatestBtn");
+    clearNode(followBtn);
+    followBtn.appendChild(cloneIcon(state.followLatest ? "check" : "follow"));
+    followBtn.appendChild(document.createTextNode("跟随最新"));
+    followBtn.setAttribute("aria-pressed", state.followLatest ? "true" : "false");
+    followBtn.title = state.followLatest ? "当前跟随最新任务，点击取消" : "回到最新任务并保持跟随";
+
+    var refreshBtn = $("refreshNowBtn");
+    clearNode(refreshBtn);
+    refreshBtn.appendChild(cloneIcon("refresh"));
+    refreshBtn.appendChild(document.createTextNode("立即刷新"));
+  }
+
+  function appendKvRow(parent, key, val) {
     var row = el("div", "kv-row");
-    row.appendChild(el("span", "kv-key", key));
-    row.appendChild(el("span", "kv-val", val));
+    row.appendChild(el("span", "kv-k", key));
+    row.appendChild(el("span", "kv-v", val));
     parent.appendChild(row);
   }
 
-  function renderRunDetail(snap, run) {
-    var detail = document.getElementById("detailCol");
-    clearNode(detail);
+  function appendDialogBadge(ctx, text, tone) {
+    ctx.appendChild(el("span", "dlg-badge" + (tone ? " " + tone : ""), text));
+  }
 
-    if (!run) {
-      var emptyCard = el("div", "card");
-      emptyCard.appendChild(el("h2", "center-title", snap.store_exists ? "当前存储根暂无任务记录" : "存储目录尚未创建"));
-      emptyCard.appendChild(el("p", "center-desc", "本看板处于严格只读模式，不会创建 .pairtern 目录或写入任何文件。当有任务建档后，界面会自动刷新显示。"));
-      detail.appendChild(emptyCard);
-      return;
+  function renderAllLogModal(run) {
+    var ctx = $("dialogContext");
+    var body = $("dialogBody");
+    clearNode(ctx);
+    clearNode(body);
+
+    appendDialogBadge(ctx, "过程记录（仅供参考）", "");
+    ctx.appendChild(el("span", "", getTaskPrimaryLabel(run)));
+    ctx.appendChild(el("span", "", "已观测 " + (run.observed_steps || 0) + " 步"));
+    if (run.truncated_events > 0 || run.dropped_events > 0) {
+      ctx.appendChild(
+        el("span", "", "已省略较早记录 " + run.truncated_events + " 条 · 跳过 " + run.dropped_events + " 条")
+      );
     }
 
-    var sm = STATUS_META[run.display_status] || { label: run.display_status, tone: "tone-neutral" };
-
-    // 1. Hero Status Card
-    var hero = el("div", "card");
-    var heroTop = el("div", "hero-top");
-
-    var titleGroup = el("div", "hero-title-group");
-    var idRow = el("div", "hero-run-id", run.run_id);
-    titleGroup.appendChild(idRow);
-
-    var subline = el("div", "hero-subline");
-    subline.appendChild(el("span", "badge badge-lg " + sm.tone, sm.label));
-    subline.appendChild(el("span", "", "L0 正式态：" + run.formal_state));
-    subline.appendChild(el("span", "", "模式：" + (MODE_LABELS[run.mode] || run.mode)));
-    subline.appendChild(el("span", "", "来源：" + (SOURCE_LABELS[run.source] || run.source)));
-    titleGroup.appendChild(subline);
-    heroTop.appendChild(titleGroup);
-
-    var nextBox = el("div", "next-actor-box");
-    nextBox.appendChild(el("div", "next-actor-caption", "下一步责任方"));
-    nextBox.appendChild(el("div", "next-actor-value", formatNextActor(run)));
-    heroTop.appendChild(nextBox);
-    hero.appendChild(heroTop);
-
-    // Contextual callouts
-    var callouts = el("div", "callout-stack");
-    var calloutCount = 0;
-
-    if (run.display_status === "running_silent") {
-      var cSilent = el("div", "banner banner-warn");
-      cSilent.appendChild(el("span", "", "长静默提示：已静默 " + formatDurationSecs(run.silent_secs) + "（≥90 秒不代表失败）。持锁仅确认调度端存活，本看板不伪造进度百分比。"));
-      callouts.appendChild(cSilent);
-      calloutCount++;
-    }
-    if (run.display_status === "interrupted") {
-      var cInt = el("div", "banner banner-danger");
-      cInt.appendChild(el("span", "", "疑似中断：调度锁已释放但未观测到正式交付。请先回到原会话核查已有记录与现场，切勿自动重派！"));
-      callouts.appendChild(cInt);
-      calloutCount++;
-    }
-    if (run.verify_ack_only || run.display_status === "ack_pending") {
-      var cAck = el("div", "banner banner-warn");
-      cAck.appendChild(el("span", "", "待补确认 ACK：裁决结果已落盘，仅需核验并补录 ACK，请勿重新复核。"));
-      callouts.appendChild(cAck);
-      calloutCount++;
-    }
-    if (run.display_status === "completed_accepted" || run.display_status === "completed_rejected" || run.display_status === "completed_failure_explained") {
-      var cDone = el("div", "banner banner-info");
-      cDone.appendChild(el("span", "", "收口边界：裁决已处理与代码合并/提交分离；PairTern 不会自动合并、提交或切换分支。"));
-      callouts.appendChild(cDone);
-      calloutCount++;
-    }
-    if (run.sidecar_degraded) {
-      var cDeg = el("div", "banner banner-warn");
-      cDeg.appendChild(el("span", "", "侧车降级提示：该任务的实时观测侧车损坏或格式异常，主状态已严格以 L0 正式协议记录为准。"));
-      callouts.appendChild(cDeg);
-      calloutCount++;
-    }
-    if (calloutCount > 0) {
-      hero.appendChild(callouts);
-    }
-
-    if (run.status_note) {
-      hero.appendChild(el("p", "status-note", "状态说明：" + run.status_note));
-    }
-
-    // 4-Stage Stepper
-    var stepper = el("div", "stepper");
-    computeFourStages(run).forEach(function (st) {
-      var box = el("div", "step-box " + st.cls);
-      box.appendChild(el("div", "step-name", st.name));
-      box.appendChild(el("div", "step-state", st.state));
-      box.appendChild(el("div", "step-time", st.time));
-      stepper.appendChild(box);
-    });
-    hero.appendChild(stepper);
-    detail.appendChild(hero);
-
-    // 2. Key Metrics Strip
-    var metrics = el("div", "metrics-grid");
-
-    // Metric 1: Elapsed & Timeout Ceiling
-    var mTime = el("div", "metric-card");
-    mTime.appendChild(el("div", "metric-label", "已耗时 / 超时上限"));
-    var elapsed = computeElapsedSecs(run, snap.generated_at);
-    var elapsedText = elapsed !== null ? formatDurationSecs(elapsed) : "—";
-    var timeoutText = typeof run.timeout_secs === "number" ? formatDurationSecs(run.timeout_secs) : "未设定";
-    mTime.appendChild(el("div", "metric-value", elapsedText + " / " + timeoutText));
-    mTime.appendChild(el("div", "metric-sub", "不显示虚假进度百分比 · 更新于 " + snap.generated_at));
-    metrics.appendChild(mTime);
-
-    // Metric 2: Observed Steps & Liveness
-    var mSteps = el("div", "metric-card");
-    mSteps.appendChild(el("div", "metric-label", "观测步骤与存活锁"));
-    mSteps.appendChild(el("div", "metric-value", "已观测 " + run.observed_steps + " 步"));
-    var liveSub = (LIVENESS_LABELS[run.liveness] || run.liveness);
-    if (run.active_step) {
-      liveSub += " · 当前：" + run.active_step;
-    } else if (typeof run.silent_secs === "number") {
-      liveSub += " · 静默 " + formatDurationSecs(run.silent_secs);
-    }
-    mSteps.appendChild(el("div", "metric-sub", liveSub));
-    metrics.appendChild(mSteps);
-
-    // Metric 3: Workspace & Allowed Scope
-    var mWs = el("div", "metric-card");
-    mWs.appendChild(el("div", "metric-label", "工作区与授权范围"));
-    mWs.appendChild(el("div", "metric-value", run.workspace_label ? run.workspace_label : "无工作区（纯提案/模拟）"));
-    var scopeSub = typeof run.allowed_count === "number" ? "授权路径 " + run.allowed_count + " 项" : "无受限路径清单";
-    if (Array.isArray(run.allowed_preview) && run.allowed_preview.length > 0) {
-      scopeSub += "：" + run.allowed_preview.slice(0, 3).join(", ") + (run.allowed_count > 3 ? " 等" : "");
-    }
-    mWs.appendChild(el("div", "metric-sub", scopeSub));
-    metrics.appendChild(mWs);
-
-    // Metric 4: Notification Summary
-    var mNotif = el("div", "metric-card");
-    mNotif.appendChild(el("div", "metric-label", "原会话通知回执（非验收）"));
-    if (run.notification) {
-      var nm = NOTIF_LABELS[run.notification.status] || { label: run.notification.status, tone: "tone-neutral" };
-      var badgeWrap = el("div", "");
-      badgeWrap.appendChild(el("span", "badge " + nm.tone, nm.label));
-      mNotif.appendChild(badgeWrap);
-      var notifParts = ["绑定校验=" + (run.notification.binding_valid ? "通过" : "异常")];
-      if (run.notification.reason_code) {
-        notifParts.push("原因码=" + run.notification.reason_code);
-      }
-      if (run.notification.uncertain_reason) {
-        notifParts.push("不确定原因=" + run.notification.uncertain_reason);
-      }
-      if (run.notification.detail_code) {
-        notifParts.push("明细=" + run.notification.detail_code);
-      }
-      mNotif.appendChild(el("div", "metric-sub", notifParts.join(" · ")));
-    } else {
-      mNotif.appendChild(el("div", "metric-value", "尚无通知记录"));
-      mNotif.appendChild(el("div", "metric-sub", "交付完成后才生成通知意图与回执"));
-    }
-    metrics.appendChild(mNotif);
-
-    detail.appendChild(metrics);
-
-    // 3. Dual-Column Split: Provisional Events vs Formal Delivery/Resolution/ACK
-    var split = el("div", "split-grid");
-
-    // Left Column: Provisional Live Events (up to 15)
-    var leftCard = el("div", "card");
-    var leftHead = el("div", "panel-header");
-    leftHead.appendChild(el("h3", "panel-title", "暂定实时观测（最多 15 条）"));
-    leftHead.appendChild(el("span", "badge tone-neutral", "暂定观测 · 非正式事实"));
-    leftCard.appendChild(leftHead);
-
-    var provMeta = el("div", "sidebar-counts");
-    provMeta.appendChild(el("span", "count-chip", "阶段：" + (run.stage && STAGE_LABELS[run.stage] ? STAGE_LABELS[run.stage] : "未知")));
-    provMeta.appendChild(el("span", "count-chip", "历史截断 " + run.truncated_events));
-    provMeta.appendChild(el("span", "count-chip", "队列丢弃 " + run.dropped_events));
-    leftCard.appendChild(provMeta);
-
-    var eventsWrap = el("div", "event-list");
-    var events = Array.isArray(run.recent_events) ? run.recent_events.slice(-15) : [];
+    var events = Array.isArray(run.recent_events) ? run.recent_events : [];
     if (events.length === 0) {
-      eventsWrap.appendChild(el("div", "empty-hint", "暂无实时侧车事件（模拟任务、仅 L0 历史记录或尚未产生事件）。"));
+      body.appendChild(
+        el(
+          "div",
+          "detail-notice",
+          run.source === "simulation"
+            ? "当前为离线模拟任务，不包含实时过程记录。下方展示各阶段时间。"
+            : run.source === "formal_only"
+            ? "当前为历史任务记录，不包含实时过程记录。下方展示各阶段时间。"
+            : "当前任务暂未收到实时过程记录。下方展示各阶段时间。"
+        )
+      );
     } else {
-      events.slice().reverse().forEach(function (ev) {
-        var row = el("div", "event-row");
-        var rTop = el("div", "event-row-top");
-        var kLabel = EVENT_KIND_LABELS[ev.kind] || ev.kind;
-        var kTone = ev.kind === "error_signal" ? "tone-danger" : (ev.kind === "stage_changed" ? "tone-running" : "tone-neutral");
-        rTop.appendChild(el("span", "badge " + kTone, kLabel));
-        var extra = [];
-        if (ev.step_lifecycle === "active") {
-          extra.push("进行中");
-        } else if (ev.step_lifecycle === "done") {
-          extra.push("已完成");
-        }
-        if (typeof ev.exit_code === "number") {
-          extra.push("exit=" + ev.exit_code);
-        }
-        rTop.appendChild(el("span", "event-time", ev.at + (extra.length ? " · " + extra.join(" · ") : "")));
-        row.appendChild(rTop);
-        row.appendChild(el("div", "event-summary", ev.summary));
-        eventsWrap.appendChild(row);
-      });
+      var ul = el("ul", "log-list");
+      events
+        .slice()
+        .reverse()
+        .forEach(function (ev) {
+          var li = el("li", "log-item");
+          li.appendChild(el("span", "log-time", formatLocalDateTime(ev.at)));
+          var desc = formatEventLine(ev);
+          if (ev.step_lifecycle === "active") {
+            desc += " · 进行中";
+          } else if (ev.step_lifecycle === "done") {
+            desc += " · 已完成";
+          }
+          li.appendChild(el("span", "log-text", desc));
+          ul.appendChild(li);
+        });
+      body.appendChild(ul);
     }
-    leftCard.appendChild(eventsWrap);
-    split.appendChild(leftCard);
 
-    // Right Column: Formal L0 Delivery, Changed Preview, Resolution, ACK
-    var rightCard = el("div", "card");
-    var rightHead = el("div", "panel-header");
-    rightHead.appendChild(el("h3", "panel-title", "正式交付、变更预览、裁决与 ACK"));
-    rightHead.appendChild(el("span", "badge tone-ok", "L0 正式事实 · 唯一真源"));
-    rightCard.appendChild(rightHead);
+    body.appendChild(el("div", "detail-section-title", "阶段时间（本地时区：" + getLocalTimeZone() + "）"));
+    var kv = el("div", "kv-grid");
+    appendKvRow(kv, "派发开始", formatLocalDateTime(run.created_at));
+    appendKvRow(kv, "提交交付", formatLocalDateTime(run.delivered_at));
+    appendKvRow(kv, "开始复核", formatLocalDateTime(run.claimed_at));
+    appendKvRow(kv, "复核结论", formatLocalDateTime(run.resolved_at));
+    appendKvRow(kv, "最终确认", formatLocalDateTime(run.acknowledged_at));
+    body.appendChild(kv);
+  }
 
-    var kv = el("div", "kv-list");
-    appendKv(kv, "L0 正式状态", run.formal_state);
-    appendKv(kv, "交付结果", run.delivery_outcome ? (run.delivery_outcome === "success" ? "成功交付 (success)" : "失败交付 (failure)") : "尚未交付");
+  function renderTechDetailModal(data, run) {
+    var ctx = $("dialogContext");
+    var body = $("dialogBody");
+    clearNode(ctx);
+    clearNode(body);
 
+    appendDialogBadge(ctx, "L0 正式事实与技术详情", "ok");
+    ctx.appendChild(el("span", "", "时区：" + getLocalTimeZone()));
+    if (data && data.served_from_cache) {
+      ctx.appendChild(el("span", "", "快照缓存 " + (data.cache_age_ms || 0) + "ms"));
+    }
+
+    body.appendChild(el("div", "detail-section-title", "任务与标识"));
+    var kv1 = el("div", "kv-grid");
+    appendKvRow(kv1, "运行标识 (run_id)", run.run_id);
+    appendKvRow(kv1, "业务任务编号 (task_code)", run.task_code || "未填写");
+    appendKvRow(kv1, "完整任务标题 (task_title)", run.task_title || "未填写");
+    appendKvRow(kv1, "任务模式 (mode)", (MODE_LABELS[run.mode] || run.mode) + " (" + run.mode + ")");
+    appendKvRow(kv1, "数据来源 (source)", (TECH_SOURCE_LABELS[run.source] || run.source) + " (" + run.source + ")");
+    appendKvRow(
+      kv1,
+      "编排端 (orchestrator)",
+      getActorName(run.orchestrator, "未知") +
+        (run.orchestrator && run.orchestrator.model ? " / " + run.orchestrator.model : "")
+    );
+    appendKvRow(
+      kv1,
+      "执行端 (executor)",
+      getActorName(run.executor, "未知") +
+        (getExecutorModel(run) ? " / " + getExecutorModel(run) : " / 未指定模型")
+    );
+    appendKvRow(kv1, "工作区标签", run.workspace_label || "无（纯提案或模拟）");
+    body.appendChild(kv1);
+
+    body.appendChild(el("div", "detail-section-title", "协议状态与观测"));
+    var kv2 = el("div", "kv-grid");
+    appendKvRow(kv2, "L0 正式状态 (formal_state)", run.formal_state);
+    appendKvRow(kv2, "展示状态 (display_status)", run.display_status);
+    appendKvRow(kv2, "下一步责任方 (next_actor)", run.next_actor);
+    appendKvRow(kv2, "交付结果 (delivery_outcome)", run.delivery_outcome || "尚未交付");
+    appendKvRow(
+      kv2,
+      "复核裁决 (resolution_decision)",
+      run.resolution_decision ? DECISION_LABELS[run.resolution_decision] || run.resolution_decision : "待裁决"
+    );
+    if (run.verify_ack_only) {
+      appendKvRow(kv2, "待办边界 (verify_ack_only)", "仅补确认 ACK，禁止重审");
+    }
+    if (run.resolution_note) {
+      appendKvRow(kv2, "裁决边界说明", run.resolution_note);
+    }
+    if (run.status_note) {
+      appendKvRow(kv2, "状态说明", run.status_note);
+    }
+    appendKvRow(kv2, "侧车阶段 (stage)", run.stage ? (STAGE_LABELS[run.stage] || run.stage) + " (" + run.stage + ")" : "未观测");
+    appendKvRow(kv2, "锁存活状态 (liveness)", (LIVENESS_LABELS[run.liveness] || run.liveness) + " (" + run.liveness + ")");
+    appendKvRow(kv2, "静默时长", typeof run.silent_secs === "number" ? formatDurationText(run.silent_secs) : "—");
+    appendKvRow(kv2, "超时上限", typeof run.timeout_secs === "number" ? formatDurationText(run.timeout_secs) : "未设定");
+    appendKvRow(kv2, "观测步骤 / 当前步骤", String(run.observed_steps || 0) + " 步" + (run.active_step ? " · " + run.active_step : ""));
+    appendKvRow(kv2, "历史截断 / 队列丢弃", (run.truncated_events || 0) + " / " + (run.dropped_events || 0));
+    appendKvRow(kv2, "侧车降级 (sidecar_degraded)", run.sidecar_degraded ? "是" : "否");
+    appendKvRow(kv2, "协议异常计数 (issue_count)", String(run.issue_count || 0));
+    body.appendChild(kv2);
+
+    body.appendChild(el("div", "detail-section-title", "交付核验、通知与存储边界"));
+    var kv3 = el("div", "kv-grid");
     if (run.delivery_summary) {
       var ds = run.delivery_summary;
-      appendKv(kv, "交付产物哈希校验", ds.verified ? "已通过严格校验" : "未通过/不可信（请人工核查）");
+      appendKvRow(kv3, "交付产物哈希校验", ds.verified ? "通过严格校验" : "未通过/不可信");
       if (typeof ds.changed_file_count === "number") {
-        appendKv(kv, "变更文件数", ds.changed_file_count + (ds.changed_files_truncated ? "（预览已截断）" : ""));
+        appendKvRow(kv3, "变更文件数", String(ds.changed_file_count) + (ds.changed_files_truncated ? "（预览截断）" : ""));
       }
       if (typeof ds.command_count === "number") {
-        appendKv(kv, "原生命令步骤统计", ds.command_count + " 次（仅原生观测，非最终验收）");
+        appendKvRow(kv3, "观测命令数（非验收）", String(ds.command_count));
       }
       if (typeof ds.has_unknown_exit_code === "boolean") {
-        appendKv(kv, "存在未知退出码", ds.has_unknown_exit_code ? "是" : "否");
+        appendKvRow(kv3, "存在未知退出码", ds.has_unknown_exit_code ? "是" : "否");
       }
       if (typeof ds.file_mutation_after_last_command === "boolean") {
-        appendKv(kv, "末次命令后有文件改动", ds.file_mutation_after_last_command ? "是" : "否");
+        appendKvRow(kv3, "末次命令后有文件改动", ds.file_mutation_after_last_command ? "是" : "否");
       }
-      if (ds.failure_stage) {
-        appendKv(kv, "失败阶段", ds.failure_stage);
+      if (ds.failure_stage || ds.failure_code) {
+        appendKvRow(kv3, "失败阶段 / 诊断码", (ds.failure_stage || "—") + " / " + (ds.failure_code || "—"));
       }
-      if (ds.failure_code) {
-        appendKv(kv, "失败诊断码", ds.failure_code);
-      }
+    } else {
+      appendKvRow(kv3, "交付校验", "尚未交付或记录异常");
     }
 
-    appendKv(kv, "独立复核裁决", run.resolution_decision ? (DECISION_LABELS[run.resolution_decision] || run.resolution_decision) : "待裁决");
-    if (run.resolution_note) {
-      appendKv(kv, "裁决边界说明", run.resolution_note);
+    if (run.notification) {
+      var n = run.notification;
+      appendKvRow(
+        kv3,
+        "原会话通知（非验收）",
+        (TECH_NOTIF_LABELS[n.status] || n.status) + " · 绑定校验=" + (n.binding_valid ? "通过" : "异常")
+      );
+      if (n.reason_code || n.uncertain_reason || n.detail_code) {
+        appendKvRow(
+          kv3,
+          "通知诊断码",
+          [n.reason_code, n.uncertain_reason, n.detail_code].filter(Boolean).join(" / ")
+        );
+      }
+    } else {
+      appendKvRow(kv3, "原会话通知", "尚无通知记录");
     }
-    appendKv(kv, "裁决时间", run.resolved_at || "—");
-    appendKv(kv, "ACK 确认时间", run.acknowledged_at || (run.verify_ack_only ? "待补确认（不重审）" : "—"));
-    appendKv(kv, "协议一致性异常数", String(run.issue_count));
-    rightCard.appendChild(kv);
 
-    if (run.delivery_summary && Array.isArray(run.delivery_summary.changed_files_preview) && run.delivery_summary.changed_files_preview.length > 0) {
-      rightCard.appendChild(el("div", "section-subhead", "变更文件预览（最多 16 条安全相对路径）"));
-      var ul = el("ul", "mono-list");
-      run.delivery_summary.changed_files_preview.forEach(function (p) {
-        ul.appendChild(el("li", "mono-list-item", p));
-      });
-      rightCard.appendChild(ul);
+    appendKvRow(kv3, "存储绑定模式", data ? data.store_binding_mode : "未知");
+    appendKvRow(
+      kv3,
+      "当前存储根",
+      data && data.active_store ? data.active_store.path_display : "未选择"
+    );
+    appendKvRow(kv3, "服务端时间", data ? formatLocalDateTime(data.server_time) : "—");
+    if (data && data.snapshot && data.snapshot.last_preflight_error) {
+      var pe = data.snapshot.last_preflight_error;
+      appendKvRow(
+        kv3,
+        "近期预检诊断码",
+        pe.diagnostic_code + " (" + pe.mode + (pe.label ? " · " + pe.label : "") + ")"
+      );
     }
+    body.appendChild(kv3);
 
     if (Array.isArray(run.allowed_preview) && run.allowed_preview.length > 0) {
-      rightCard.appendChild(el("div", "section-subhead", "授权范围预览（最多 8 条）"));
-      var aul = el("ul", "mono-list");
+      body.appendChild(
+        el(
+          "div",
+          "detail-section-title",
+          "授权范围预览（共 " + (run.allowed_count || run.allowed_preview.length) + " 项）"
+        )
+      );
+      var aul = el("ul", "file-list");
       run.allowed_preview.forEach(function (p) {
-        aul.appendChild(el("li", "mono-list-item", p));
+        var li = el("li", "file-item");
+        li.appendChild(el("span", "file-path", p));
+        aul.appendChild(li);
       });
-      rightCard.appendChild(aul);
+      body.appendChild(aul);
     }
 
-    split.appendChild(rightCard);
-    detail.appendChild(split);
+    if (Array.isArray(run.recent_events) && run.recent_events.length > 0) {
+      body.appendChild(el("div", "detail-section-title", "近期活动原始安全摘要（诊断）"));
+      var evUl = el("ul", "log-list");
+      run.recent_events
+        .slice()
+        .reverse()
+        .forEach(function (ev) {
+          var li = el("li", "log-item");
+          li.appendChild(el("span", "log-time", formatLocalDateTime(ev.at)));
+          var rawLine = "[" + cleanText(ev.kind || "unknown") + "] " + cleanText(ev.summary || "");
+          if (typeof ev.exit_code === "number") {
+            rawLine += " (exit=" + ev.exit_code + ")";
+          }
+          if (ev.step_lifecycle) {
+            rawLine += " [" + cleanText(ev.step_lifecycle) + "]";
+          }
+          li.appendChild(el("span", "log-text", rawLine));
+          evUl.appendChild(li);
+        });
+      body.appendChild(evUl);
+    }
+  }
+
+  function formatReviewMergeBoundaryZh(rs) {
+    var fs = rs.formal_state;
+    var dec = rs.resolution_decision;
+    if (fs === "completed") {
+      if (dec === "accepted") {
+        return "复核通过且已最终确认，但默认未自动合并或提交代码，整合需单独执行。";
+      }
+      if (dec === "rejected") {
+        return "复核未通过，本次交付未被接受，也未合并。";
+      }
+      if (dec === "failure_explained") {
+        return "本次交付失败并已说明原因，无有效交付，也未合并。";
+      }
+      return "任务已结束，默认未自动合并或提交代码。";
+    }
+    if (fs === "ack_pending") {
+      if (dec === "accepted") {
+        return "复核通过结论已保存（待最终确认），默认未自动合并或提交代码。";
+      }
+      if (dec === "rejected") {
+        return "复核未通过结论已保存（待最终确认），本次交付未被接受，也未合并。";
+      }
+      if (dec === "failure_explained") {
+        return "失败说明结论已保存（待最终确认），无有效交付，也未合并。";
+      }
+    }
+    if (fs === "awaiting_explanation" || fs === "explanation_claimed") {
+      return "交付失败且尚未完成失败说明，无有效交付，也未合并。";
+    }
+    if (fs === "awaiting_review" || fs === "review_claimed") {
+      return "尚未形成最终复核结论，默认未合并；执行端自报测试与完成通知均不等于复核通过。";
+    }
+    return "默认未自动合并或提交，整合需单独人工确认。";
+  }
+
+  function formatReviewPendingActionZh(rs) {
+    var fs = rs.formal_state;
+    if (fs === "awaiting_review") {
+      return "等待编排端认领并开展独立复核。";
+    }
+    if (fs === "awaiting_explanation") {
+      return "等待编排端认领并补充失败说明。";
+    }
+    if (fs === "review_claimed") {
+      return "编排端正在独立复核，完成后将保存复核结论。";
+    }
+    if (fs === "explanation_claimed") {
+      return "编排端正在整理并保存失败说明。";
+    }
+    if (fs === "ack_pending" || rs.verify_ack_only) {
+      return "复核结论已保存，仅需完成最终确认，请勿重新复核。";
+    }
+    if (fs === "completed") {
+      return "无待办流程操作（如需合并代码，请单独确认执行）。";
+    }
+    if (fs === "inconsistent") {
+      return "记录异常，需人工核查。";
+    }
+    return "请查看当前任务状态或技术详情。";
+  }
+
+  function appendDetailRetryButton(parent, kind, title) {
+    var retryBtn = el("button", "detail-retry-btn", "重新读取");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", function () {
+      openRemoteDetailModal(kind, title, findConnectedDocButtonByKind(kind));
+    });
+    parent.appendChild(retryBtn);
+  }
+
+  function renderRemoteDetailContent(payload, modalTitle) {
+    var detail = payload.detail;
+    var ctx = $("dialogContext");
+    var body = $("dialogBody");
+    clearNode(ctx);
+    clearNode(body);
+
+    var ct = detail.content_type;
+    var dc = detail.display_copy || {};
+
+    if (ct === "full_text") {
+      appendDialogBadge(ctx, "非权威展示正文", "ok");
+      ctx.appendChild(
+        el(
+          "span",
+          "",
+          dc.prepared_by ? "来源：独立展示副本（" + dc.prepared_by + "）" : "来源：独立展示副本"
+        )
+      );
+      if (detail.content_timestamp) {
+        ctx.appendChild(el("span", "", "展示版时间：" + formatLocalDateTime(detail.content_timestamp)));
+      }
+      if (detail.formal_timestamp) {
+        ctx.appendChild(el("span", "", "正式记录时间：" + formatLocalDateTime(detail.formal_timestamp)));
+      }
+    } else if (ct === "summary") {
+      if (detail.kind === "files") {
+        appendDialogBadge(ctx, "已校验变更文件清单", "ok");
+      } else {
+        appendDialogBadge(ctx, "只读摘要（无展示正文）", "warn");
+      }
+      if (detail.formal_timestamp) {
+        ctx.appendChild(el("span", "", "记录时间：" + formatLocalDateTime(detail.formal_timestamp)));
+      }
+    } else {
+      appendDialogBadge(ctx, "不可用", "danger");
+      if (detail.formal_timestamp) {
+        ctx.appendChild(el("span", "", "时间：" + formatLocalDateTime(detail.formal_timestamp)));
+      }
+    }
+
+    var stateZh = DETAIL_STATE_ZH[detail.state_code] || "当前详情暂不可用，请刷新后重试。";
+    if (ct === "full_text") {
+      body.appendChild(
+        el(
+          "div",
+          "detail-notice info",
+          "展示版说明：以下正文来自独立准备的非权威展示副本" +
+            (dc.prepared_by ? "（准备方：" + dc.prepared_by + "）" : "") +
+            "，已通过完整性核验；正式结论仍以记录事实与下方只读摘要为准。"
+        )
+      );
+      var pre = el("pre", "detail-pre");
+      pre.textContent = cleanMultilineText(detail.full_text || "");
+      body.appendChild(pre);
+    } else if (ct === "summary" && detail.kind !== "files") {
+      var copyHint = "当前未提供独立展示正文副本，以下为基于正式记录生成的只读摘要。";
+      if (dc.state === "fallback_invalid") {
+        var rejZh = dc.rejection_code ? REJECTION_CODE_ZH[dc.rejection_code] || "完整性或安全核验未通过" : "完整性或安全核验未通过";
+        copyHint = "独立展示正文副本未通过核验（" + rejZh + "），已安全回退为只读摘要。";
+      } else if (dc.state === "blocked_stage") {
+        copyHint = "当前任务阶段尚未开放展示正文，以下仅提供正式状态只读摘要。";
+      }
+      body.appendChild(el("div", "detail-notice warn", copyHint));
+    } else if (ct === "unavailable") {
+      body.appendChild(el("div", "detail-notice danger", "不可用原因：" + stateZh));
+      appendDetailRetryButton(body, detail.kind, modalTitle || "详情");
+    }
+
+    if (detail.task_summary) {
+      var ts = detail.task_summary;
+      body.appendChild(el("div", "detail-section-title", "任务只读摘要"));
+      var kvT = el("div", "kv-grid");
+      appendKvRow(kvT, "任务编号", ts.task_code || "未填写");
+      appendKvRow(kvT, "任务标题", ts.task_title || "未填写");
+      appendKvRow(kvT, "运行编号", ts.run_id);
+      appendKvRow(
+        kvT,
+        "模式 / 来源",
+        (MODE_LABELS[ts.mode] || "常规任务") + " / " + (SOURCE_LABELS[ts.source] || "历史记录")
+      );
+      appendKvRow(kvT, "编排端", getActorName(ts.orchestrator, "未知"));
+      appendKvRow(
+        kvT,
+        "执行端 / 指定模型",
+        getActorName(ts.executor, "未知") +
+          (ts.executor && ts.executor.model ? " / " + ts.executor.model : " / 未指定")
+      );
+      appendKvRow(kvT, "开始时间", formatLocalDateTime(ts.started_at || ts.created_at));
+      appendKvRow(kvT, "超时上限", typeof ts.timeout_secs === "number" ? formatDurationText(ts.timeout_secs) : "未设定");
+      appendKvRow(kvT, "工作区", ts.workspace_label || "无");
+      appendKvRow(
+        kvT,
+        "任务信息状态",
+        (METADATA_STATUS_ZH[ts.metadata_status] || "未知") + (ts.sidecar_degraded ? "（实时记录受限）" : "")
+      );
+      body.appendChild(kvT);
+
+      if (Array.isArray(ts.allowed_preview) && ts.allowed_preview.length > 0) {
+        body.appendChild(
+          el(
+            "div",
+            "detail-section-title",
+            "许可路径预览（共 " +
+              (ts.allowed_count || ts.allowed_preview.length) +
+              " 项" +
+              (ts.allowed_truncated ? "，已截断展示" : "") +
+              "）"
+          )
+        );
+        var ulA = el("ul", "file-list");
+        ts.allowed_preview.forEach(function (p) {
+          var li = el("li", "file-item");
+          li.appendChild(el("span", "file-path", p));
+          ulA.appendChild(li);
+        });
+        body.appendChild(ulA);
+      }
+    }
+
+    if (detail.delivery_summary) {
+      var ds = detail.delivery_summary;
+      body.appendChild(el("div", "detail-section-title", "交付只读摘要"));
+      if (ds.self_reported_tests_are_not_acceptance) {
+        body.appendChild(
+          el(
+            "div",
+            "detail-notice info",
+            "边界提示：执行端自报测试与完成通知均不等于独立复核验收，需由编排端独立核验后给出结论。"
+          )
+        );
+      }
+      var kvD = el("div", "kv-grid");
+      appendKvRow(kvD, "产物核验", ds.verified ? "已通过完整性核验" : "未通过核验");
+      appendKvRow(
+        kvD,
+        "交付结果",
+        ds.delivery_outcome === "success" ? "成功交付（待复核验收）" : ds.delivery_outcome === "failure" ? "失败交付" : "未知"
+      );
+      appendKvRow(kvD, "交付时间", formatLocalDateTime(ds.delivered_at));
+      if (ds.artifact_kind) {
+        appendKvRow(kvD, "产物类型", ARTIFACT_KIND_ZH[ds.artifact_kind] || "标准交付产物");
+      }
+      if (typeof ds.changed_file_count === "number") {
+        var countDetail = String(ds.changed_file_count) + " 个";
+        if (ds.change_kind_counts) {
+          var kc = ds.change_kind_counts;
+          countDetail +=
+            "（新增 " + kc.added + " / 修改 " + kc.modified + " / 删除 " + kc.deleted + (kc.other ? " / 其他 " + kc.other : "") + "）";
+        }
+        appendKvRow(kvD, "变更文件", countDetail);
+      }
+      if (typeof ds.command_count === "number") {
+        appendKvRow(kvD, "已观测命令数（不等于验收）", String(ds.command_count));
+      }
+      if (typeof ds.has_unknown_exit_code === "boolean") {
+        appendKvRow(kvD, "存在未知退出码", ds.has_unknown_exit_code ? "是" : "否");
+      }
+      if (typeof ds.file_mutation_after_last_command === "boolean") {
+        appendKvRow(kvD, "末次命令后有文件改动", ds.file_mutation_after_last_command ? "是" : "否");
+      }
+      if (ds.failure_stage || ds.failure_code) {
+        var stageZh = ds.failure_stage ? FAILURE_STAGE_ZH[ds.failure_stage] || "执行环节" : "—";
+        var codeZh = ds.failure_code ? PREFLIGHT_DIAGNOSTIC_ZH[ds.failure_code] || "详见技术详情" : "—";
+        appendKvRow(kvD, "失败环节 / 原因", stageZh + " / " + codeZh);
+      }
+      if (typeof ds.offending_paths_count === "number" && ds.offending_paths_count > 0) {
+        appendKvRow(kvD, "越界路径数", String(ds.offending_paths_count));
+      }
+      if (ds.notification) {
+        appendKvRow(kvD, "完成通知", NOTIF_LABELS[ds.notification.status] || "状态未知");
+      }
+      body.appendChild(kvD);
+
+      if (Array.isArray(ds.host_checks) && ds.host_checks.length > 0) {
+        body.appendChild(el("div", "detail-section-title", "主机结构核验"));
+        var ulC = el("ul", "file-list");
+        ds.host_checks.forEach(function (ck) {
+          var li = el("li", "file-item");
+          li.appendChild(el("span", "file-path", HOST_CHECK_ZH[ck.name] || "主机结构检查"));
+          li.appendChild(
+            el("span", "file-kind", (ck.passed ? "通过" : "未通过") + "（退出码 " + ck.exit_code + "）")
+          );
+          ulC.appendChild(li);
+        });
+        body.appendChild(ulC);
+      }
+    }
+
+    if (detail.files_summary) {
+      var fsSum = detail.files_summary;
+      body.appendChild(el("div", "detail-section-title", "变更文件清单（只读核验）"));
+      var kvF = el("div", "kv-grid");
+      appendKvRow(kvF, "交付时间", formatLocalDateTime(fsSum.delivered_at));
+      appendKvRow(
+        kvF,
+        "文件统计",
+        "共 " +
+          fsSum.total_files +
+          " 个，当前展示 " +
+          fsSum.shown_files +
+          " 个" +
+          (fsSum.truncated ? "（已达上限 " + fsSum.max_files + "，省略 " + fsSum.omitted_files + " 个）" : "")
+      );
+      if (fsSum.kind_counts) {
+        var fkc = fsSum.kind_counts;
+        appendKvRow(
+          kvF,
+          "变更分类",
+          "新增 " + fkc.added + " · 修改 " + fkc.modified + " · 删除 " + fkc.deleted + (fkc.other ? " · 其他 " + fkc.other : "")
+        );
+      }
+      if (fsSum.omitted_unsafe_files > 0) {
+        appendKvRow(kvF, "已过滤不安全路径", String(fsSum.omitted_unsafe_files) + " 项");
+      }
+      body.appendChild(kvF);
+
+      if (Array.isArray(fsSum.files) && fsSum.files.length > 0) {
+        var ulF = el("ul", "file-list");
+        fsSum.files.forEach(function (f) {
+          var li = el("li", "file-item");
+          li.appendChild(el("span", "file-path", f.path));
+          li.appendChild(el("span", "file-kind", FILE_KIND_LABELS[f.kind] || "其他"));
+          ulF.appendChild(li);
+        });
+        body.appendChild(ulF);
+      } else {
+        body.appendChild(el("div", "detail-notice", "本轮交付没有记录变更文件。"));
+      }
+    }
+
+    if (detail.review_summary) {
+      var rs = detail.review_summary;
+      body.appendChild(el("div", "detail-section-title", "独立复核只读摘要"));
+      if (rs.not_merged_by_default) {
+        body.appendChild(
+          el("div", "detail-notice info", "合并边界：" + formatReviewMergeBoundaryZh(rs))
+        );
+      }
+      var kvR = el("div", "kv-grid");
+      appendKvRow(
+        kvR,
+        "复核结论",
+        rs.resolution_decision ? DECISION_LABELS[rs.resolution_decision] || "已有结论" : "尚未裁决"
+      );
+      appendKvRow(kvR, "当前阶段", FORMAL_STATE_ZH[rs.formal_state] || "状态未知");
+      appendKvRow(kvR, "后续说明", formatReviewPendingActionZh(rs));
+      if (rs.verify_ack_only) {
+        appendKvRow(kvR, "确认边界", "仅需最终确认，请勿重新复核");
+      }
+      appendKvRow(kvR, "认领复核时间", formatLocalDateTime(rs.claimed_at));
+      appendKvRow(kvR, "复核结论时间", formatLocalDateTime(rs.resolved_at));
+      appendKvRow(kvR, "最终确认时间", formatLocalDateTime(rs.acknowledged_at));
+      if (rs.notification) {
+        appendKvRow(kvR, "完成通知", NOTIF_LABELS[rs.notification.status] || "状态未知");
+      }
+      body.appendChild(kvR);
+    }
+  }
+
+  function openRemoteDetailModal(kind, title, triggerEl) {
+    var data = state.lastResponse;
+    var run = getCurrentFocusedRun();
+    if (!data || !data.active_store || !data.active_store.token || !run) {
+      return;
+    }
+    var reqStoreToken = data.active_store.token;
+    var reqRunId = run.run_id;
+
+    abortPendingDetailRequest();
+    var reqSeq = state.detailRequestSeq;
+    state.activeModal = { type: "detail", kind: kind, storeToken: reqStoreToken, runId: reqRunId };
+    openDialog(triggerEl, title, { kind: kind });
+    $("dialogContext").appendChild(el("span", "", getTaskPrimaryLabel(run)));
+    $("dialogBody").appendChild(el("div", "detail-notice", "正在读取只读详情..."));
+
+    var fetchOpts = { cache: "no-store", credentials: "same-origin" };
+    if (typeof AbortController === "function") {
+      state.detailAbortController = new AbortController();
+      fetchOpts.signal = state.detailAbortController.signal;
+    }
+
+    fetch(buildDetailUrl(reqStoreToken, reqRunId, kind), fetchOpts)
+      .then(function (res) {
+        if (
+          reqSeq !== state.detailRequestSeq ||
+          !state.activeModal ||
+          state.activeModal.type !== "detail" ||
+          state.activeModal.storeToken !== reqStoreToken ||
+          state.activeModal.runId !== reqRunId
+        ) {
+          return null;
+        }
+        if (!res.ok) {
+          return res
+            .json()
+            .catch(function () {
+              return null;
+            })
+            .then(function (errBody) {
+              if (reqSeq !== state.detailRequestSeq || !state.activeModal) {
+                return null;
+              }
+              state.detailAbortController = null;
+              var errCode = errBody && typeof errBody.error === "string" ? errBody.error : "";
+              if (errCode === "store_selection_invalid" || res.status === 403) {
+                handleStoreSelectionInvalidated();
+                return null;
+              }
+              clearNode($("dialogContext"));
+              clearNode($("dialogBody"));
+              appendDialogBadge($("dialogContext"), "不可用", "danger");
+              $("dialogBody").appendChild(
+                el(
+                  "div",
+                  "detail-notice danger",
+                  res.status === 404
+                    ? "该任务已不在当前视图或记录不存在，无法读取详情。"
+                    : "读取只读详情失败（HTTP " + res.status + "），请刷新后重试。"
+                )
+              );
+              appendDetailRetryButton($("dialogBody"), kind, title);
+              return null;
+            });
+        }
+        return res.json().then(function (payload) {
+          if (
+            reqSeq !== state.detailRequestSeq ||
+            !state.activeModal ||
+            state.activeModal.type !== "detail" ||
+            state.activeModal.storeToken !== reqStoreToken ||
+            state.activeModal.runId !== reqRunId
+          ) {
+            return null;
+          }
+          state.detailAbortController = null;
+          if (
+            !payload ||
+            !payload.ok ||
+            !payload.detail ||
+            !payload.active_store ||
+            payload.active_store.token !== reqStoreToken ||
+            payload.run_id !== reqRunId ||
+            payload.kind !== kind
+          ) {
+            clearNode($("dialogContext"));
+            clearNode($("dialogBody"));
+            appendDialogBadge($("dialogContext"), "核验失败", "danger");
+            $("dialogBody").appendChild(
+              el("div", "detail-notice danger", "详情响应与当前存储根或任务不匹配，已拒绝展示。")
+            );
+            appendDetailRetryButton($("dialogBody"), kind, title);
+            return null;
+          }
+          var currentRun = getCurrentFocusedRun();
+          if (currentRun && currentRun.run_id === reqRunId) {
+            var dcMeta = payload.detail.display_copy || {};
+            state.detailButtonModes[detailCacheKey(reqStoreToken, reqRunId, kind)] = {
+              contentType: payload.detail.content_type,
+              displayCopyState: dcMeta.state || "",
+              preparedBy: dcMeta.prepared_by || "",
+              stateCode: payload.detail.state_code || "",
+              fingerprint: runDetailFingerprint(currentRun),
+              observedAt: Date.now()
+            };
+          }
+          renderRemoteDetailContent(payload, title);
+          if (currentRun && currentRun.run_id === reqRunId) {
+            renderDocs(currentRun);
+          }
+          return null;
+        });
+      })
+      .catch(function () {
+        if (reqSeq !== state.detailRequestSeq || !state.activeModal) {
+          return;
+        }
+        state.detailAbortController = null;
+        clearNode($("dialogContext"));
+        clearNode($("dialogBody"));
+        appendDialogBadge($("dialogContext"), "连接异常", "danger");
+        $("dialogBody").appendChild(
+          el(
+            "div",
+            "detail-notice danger",
+            "无法连接本地看板服务以获取只读详情，当前界面可能并非实时状态，请重新双击入口打开。"
+          )
+        );
+        appendDetailRetryButton($("dialogBody"), kind, title);
+      });
   }
 
   function renderAll() {
     var data = state.lastResponse;
-    var workspace = document.getElementById("workspaceView");
-    var picker = document.getElementById("storePickerView");
+    var workspace = $("workspaceView");
+    var picker = $("storePickerView");
 
     renderBanners(data);
 
@@ -1959,26 +4295,119 @@ html, body {
     var snap = data.snapshot;
     var focused = resolveFocusedRun(snap.runs);
     renderTopBar(data, focused);
-    renderRunList(snap, focused);
-    renderRunDetail(snap, focused);
+    renderTaskDropdown(snap, focused);
+    renderHeroAndTrack(focused);
+    renderStats(snap, focused);
+    renderTimeline(focused);
+    renderDocs(focused);
+    renderFooterControls(focused);
+    tickClockAndElapsed();
+
+    if (state.activeModal && focused && state.activeModal.runId === focused.run_id) {
+      if (state.activeModal.type === "log") {
+        renderAllLogModal(focused);
+      } else if (state.activeModal.type === "tech") {
+        renderTechDetailModal(data, focused);
+      }
+    }
   }
 
-  document.getElementById("refreshNowBtn").addEventListener("click", function () {
-    fetchSnapshot(true, false);
+  $("taskPicker").addEventListener("change", function (ev) {
+    var runId = ev && ev.target ? ev.target.value : "";
+    if (!runId) {
+      return;
+    }
+    if (state.selectedRunId !== runId) {
+      state.detailButtonModes = {};
+      closeDialog(false);
+    }
+    state.selectedRunId = runId;
+    state.followLatest = false;
+    renderAll();
   });
 
-  document.getElementById("followLatestBtn").addEventListener("click", function () {
+  $("storeSelector").addEventListener("change", function (ev) {
+    var token = ev && ev.target ? ev.target.value : "";
+    if (token) {
+      selectKnownStore(token);
+    }
+  });
+
+  $("followLatestBtn").addEventListener("click", function () {
     state.followLatest = !state.followLatest;
-    if (state.followLatest && state.lastResponse && state.lastResponse.snapshot && state.lastResponse.snapshot.runs.length > 0) {
-      state.selectedRunId = state.lastResponse.snapshot.runs[0].run_id;
+    if (
+      state.followLatest &&
+      state.lastResponse &&
+      state.lastResponse.snapshot &&
+      Array.isArray(state.lastResponse.snapshot.runs) &&
+      state.lastResponse.snapshot.runs.length > 0
+    ) {
+      var latestId = state.lastResponse.snapshot.runs[0].run_id;
+      if (state.selectedRunId !== latestId) {
+        state.detailButtonModes = {};
+        closeDialog(false);
+      }
+      state.selectedRunId = latestId;
     }
     renderAll();
   });
 
-  document.getElementById("storeSelector").addEventListener("change", function (ev) {
-    var token = ev.target.value;
-    if (token) {
-      selectKnownStore(token);
+  $("refreshNowBtn").addEventListener("click", function () {
+    state.detailButtonModes = {};
+    fetchSnapshot(true, false);
+  });
+
+  $("allLogBtn").addEventListener("click", function () {
+    var run = getCurrentFocusedRun();
+    if (!run) {
+      return;
+    }
+    abortPendingDetailRequest();
+    state.activeModal = { type: "log", runId: run.run_id };
+    openDialog($("allLogBtn"), "全部活动记录", { id: "allLogBtn" });
+    renderAllLogModal(run);
+  });
+
+  $("techDetailBtn").addEventListener("click", function () {
+    var run = getCurrentFocusedRun();
+    if (!run) {
+      return;
+    }
+    abortPendingDetailRequest();
+    state.activeModal = { type: "tech", runId: run.run_id };
+    openDialog($("techDetailBtn"), "技术详情", { id: "techDetailBtn" });
+    renderTechDetailModal(state.lastResponse, run);
+  });
+
+  $("dialogCloseBtn").addEventListener("click", function () {
+    closeDialog(true);
+  });
+
+  $("detailDialog").addEventListener("cancel", function (ev) {
+    if (ev && typeof ev.preventDefault === "function") {
+      ev.preventDefault();
+    }
+    closeDialog(true);
+  });
+
+  $("detailDialog").addEventListener("click", function (ev) {
+    var dlg = $("detailDialog");
+    if (!ev || ev.target !== dlg || typeof dlg.getBoundingClientRect !== "function") {
+      return;
+    }
+    var r = dlg.getBoundingClientRect();
+    if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) {
+      closeDialog(true);
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    var dlg = $("detailDialog");
+    if (dlg && dlg.open && ev && (ev.key === "Escape" || ev.key === "Esc")) {
+      if (typeof ev.preventDefault === "function") {
+        ev.preventDefault();
+      }
+      closeDialog(true);
     }
   });
 

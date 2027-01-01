@@ -9,7 +9,16 @@ PairTern 观测模块为 Windows 个人开发者提供严格只读、厂商中�
 - **L0 · 正式协议事实（唯一真源）**：复用 `<store_root>/.pairtern/runs/<run_id>/` 下的正式记录、`.pairtern/artifacts/<run_id>/result.json` 的严格哈希与绑定校验，以及 `.pairtern/notifications/<run_id>/` 通知记录。观测模块绝不在 `runs/<run_id>/` 内新增任何文件，也不改变正式记录白名单与绑定约束。正式状态（`inconsistent`、`completed`、`ack_pending`、`review_claimed`、`explanation_claimed`、`awaiting_review`、`awaiting_explanation`）始终优先于临时观测侧车。
 - **L1 · 厂商中性观测层（`src/monitor.rs`、`src/monitor_storage.rs`）**：`MonitorMeta`、`MonitorLive`、`ParsedMonitorEvent`、`NormalizedMonitorEvent`（含向后兼容的可选 `step_id` 与 `step_lifecycle`）、`MonitorSnapshot`、`DisplayStatus` 均保持厂商中性。步骤关联仅依据结构化 `(step_id, step_lifecycle)`，坚持完成优先、有界去重与未知安全降级（绝不从展示文案反解析）。全部监控侧车 I/O 隔离在独立后台线程内完成；正式调度/管道线程绝不等待落盘、持锁或线程退出。同一套快照、终端与 Web 看板同时适用于 `Codex × Gemini`、`Claude × Codex CLI` 或未知双方。
 - **L2 · AGY 实时翻译层（`src/live.rs`）**：仅限严格纯函数 `parse_agy_live_event(line: &[u8]) -> Option<ParsedMonitorEvent>`，绝不读取系统时钟或全局状态，仅提取可选源时间戳与结构化中性事实；在真实执行 `stdout` 管道按 8 KiB 增量读取并经非阻塞 `try_send` 投递，绝不阻塞正式读取、不分析 Shell 语义、不推断测试通过，也不把流内 `result` 当作正式交付。
-- **内置 Local Web 与启动层（`src/monitor_web.rs`、`src/monitor_launch.rs`、`src/monitor_stores.rs`、`assets/monitor.html`）**：通过 `include_str!` 内嵌单页离线中文界面，仅用 `std::net::TcpListener` 绑定 `127.0.0.1:0`，仅提供 `GET /`、`GET /api/snapshot` 与 `GET /api/detail`。前端只消费 L1 JSON，不在浏览器解析厂商流或重建正式状态逻辑。
+- **内置 Local Web 与启动层（`src/monitor_web.rs`、`src/monitor_launch.rs`、`src/monitor_stores.rs`、`assets/monitor.html`）**：通过 `include_str!` 内嵌单页离线中文紧凑看板，仅用 `std::net::TcpListener` 绑定 `127.0.0.1:0`，仅提供 `GET /`、`GET /api/snapshot` 与 `GET /api/detail`。前端只消费 L1 JSON，不在浏览器解析厂商流或重建正式状态逻辑。
+
+## 紧凑一屏 Local Web 看板与只读弹窗
+
+`assets/monitor.html` 采用面向常规桌面与 Edge `--app` 窗口设计的紧凑一屏布局（适配 `1040×700`、`1014×607` 及 `774×507` 短窗口与缩放，窄屏自动纵向排列，确保短窗口可查看全部主要内容）：
+
+- **顶部深蓝导航栏**：左侧展示厂商中性的编排端与执行端协作双方（未知不猜）、指定目录标识或已知存储根切换下拉（仅非显式模式），右侧展示本地时区实时时钟与连接/离线模拟/实时记录受限/非实时状态标识。
+- **任务选择与五阶段主视图**：顶部任务下拉支持切换最近 50 条运行记录（同一 `task_code` 多次运行附加短标识区分；旧任务缺少标题时直接以模式、本地时间与短 `run_id` 标识，例如“开发任务 · 时间 · 短编号”，不重复提示“无显式标题”，也不猜测任务）。主卡片以简洁中文突出当前真实状态（严格区分正在执行、静默超 90 秒并非失败、等待复核且已交付尚未验收、复核中、待最终确认请勿重审、复核通过默认未合并、未通过/失败/疑似中断/记录异常；绝不把成功交付等同于复核通过，也不以末条交付事件覆盖后续正式复核状态）、仅标注指定执行模型（未知显示“未指定”）、单行任务目标（长中文/长英文可经悬浮与弹窗查看完整内容）与五阶段进度条（`已派发` → `执行中` → `等待复核` → `复核中` → `已结束`）。
+- **四项核心指标与双栏面板**：指标条展示本地开始时间、已用时间/总用时（任务结束后自动冻结总用时，不显示虚假百分比）、观测步骤数与最近活动时间。左栏展示最近 6 条经结构化字段与标准化安全摘要映射后的简洁中文活动（未知摘要安全回退为中文类别，相对文件名原样保留，绝不把命令退出码 0 表述为测试通过），空态同样保持无内部术语，并支持打开“全部记录”无障碍滚动弹窗；右栏绑定 `GET /api/detail` 四类只读预览入口（任务单、执行交付、文件变更、独立复核），尚未得知正文类型前统一显示“查看详情”（文件变更为“查看清单”），禁止为显示按钮持续预取全文；点击读取后按当前响应明确区分“查看正文”（标注非权威展示版来源）、“查看摘要”、“查看清单”或“暂不可用”（说明原因并支持重试），且在切换存储根、切换任务、手动刷新、任务状态变化或缓存超时后自动失效，避免长期误报。
+- **技术详情与交互安全**：底部提供“技术详情”入口（集中保留 L0 正式态、ACK、哈希校验、侧车阶段与降级、锁存活状态、原会话通知回执、授权范围、原始标识与近期原始安全摘要，保持主界面与普通弹窗简洁易懂）、“跟随最新”与“立即刷新”。全部弹窗均为局部滚动的无障碍 `<dialog>`，支持 `Esc`、关闭按钮与遮罩关闭，即使 `renderDocs` 重新创建交付按钮也能将焦点准确恢复至当前仍连接 DOM 的对应按钮；切换存储根、切换任务、根失效或关闭弹窗时立即中止并清空旧请求与旧内容，迟到响应绝不覆盖当前画面。全部文本严格通过安全 DOM（`textContent`）渲染，禁用动态 HTML 与外部网络资源。
 
 ## 侧车存储（`<store_root>/.pairtern/monitor/<run_id>/`）
 

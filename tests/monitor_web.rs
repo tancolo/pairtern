@@ -2205,3 +2205,82 @@ fn m38c_web_api_detail_security_matrix_and_no_lifetime_extension() {
         "rejected /api/detail requests must never extend server lifetime"
     );
 }
+
+#[test]
+fn m38c_compact_dashboard_html_invariants_and_detail_dialog_wiring() {
+    // Compact single-screen dashboard structure, 5-stage track, 4 read-only /api/detail entries,
+    // accessible modal dialog, local clock, and strict anti-demo / zero-unsafe-DOM invariants.
+    for required in [
+        "PairTern 本地看板",
+        "id=\"taskPicker\"",
+        "id=\"stageTrack\"",
+        "id=\"clock\"",
+        "id=\"timeline\"",
+        "id=\"docs\"",
+        "id=\"detailDialog\"",
+        "id=\"techDetailBtn\"",
+        "id=\"allLogBtn\"",
+        "/api/detail?store=",
+        "查看详情",
+        "查看正文",
+        "查看摘要",
+        "查看清单",
+        "暂不可用",
+        "非权威展示正文",
+        "只读摘要（无展示正文）",
+        "已校验变更文件清单",
+        "自报测试与完成通知均不等于独立复核验收",
+        "默认未合并",
+        "派发完成（已提交交付）",
+        "执行输出已结束（待核验）",
+        "isConnected",
+        "detailRequestSeq",
+    ] {
+        assert!(
+            MONITOR_HTML.contains(required),
+            "monitor.html missing compact dashboard contract marker '{required}'"
+        );
+    }
+
+    for forbidden_demo in [
+        "模拟数据",
+        "演示下一步",
+        "仅演示",
+        "不连接真实任务",
+        "unsafe-inline",
+        "gemini-4-neon-high",
+        "无显式标题",
+        "显式绑定 · ",
+        "已交付 · 非验收",
+    ] {
+        assert!(
+            !MONITOR_HTML.contains(forbidden_demo),
+            "production monitor.html must not contain prototype/demo or stiff marker '{forbidden_demo}'"
+        );
+    }
+
+    // Verify GET / serves the exact compact HTML with strict SHA-256 CSP header (no unsafe-inline).
+    let fx = ScopedDir::new("m38c-compact-html");
+    let store = fx.path().join("store");
+    fs::create_dir_all(&store).unwrap();
+    let server = MonitorWebServer::bind(
+        MonitorStoreMode::Explicit(store),
+        MonitorServerConfig::default(),
+    )
+    .unwrap()
+    .spawn()
+    .unwrap();
+
+    let resp = valid_get(server.port(), "/");
+    assert_eq!(resp.status, 200);
+    assert_security_headers(&resp.headers);
+    assert!(resp.body.contains("id=\"detailDialog\""));
+    assert!(resp.body.contains("/api/detail?store="));
+    let csp = extract_header_value(&resp.headers, "content-security-policy")
+        .expect("CSP header present on GET /");
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("unsafe-eval"));
+
+    server.shutdown();
+    server.join();
+}
