@@ -96,7 +96,7 @@ struct PendingCommandFact {
     output_handle_for_correlation: Option<String>,
 }
 
-fn is_file_mutating_tool(tool_name: &str) -> bool {
+pub(crate) fn is_file_mutating_tool(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -123,7 +123,29 @@ fn is_file_mutating_tool(tool_name: &str) -> bool {
         || lower.starts_with("apply_")
 }
 
-fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn is_file_reading_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "list_dir"
+            | "find_by_name"
+            | "grep_search"
+            | "search_files"
+            | "open_file"
+            | "cat_file"
+    ) || lower.starts_with("read_")
+        || lower.starts_with("view_")
+        || lower.starts_with("list_")
+        || lower.starts_with("find_")
+        || lower.starts_with("grep_")
+        || lower.starts_with("search_")
+}
+
+pub(crate) fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
         return (s.to_string(), false);
     }
@@ -163,7 +185,7 @@ fn is_secret_keyword(lower: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-fn is_secret_token(tok: &str) -> bool {
+pub(crate) fn is_secret_token(tok: &str) -> bool {
     let stripped = tok.trim_matches(|c: char| {
         matches!(
             c,
@@ -207,7 +229,7 @@ fn is_secret_token(tok: &str) -> bool {
     false
 }
 
-fn is_secret_label(tok: &str) -> bool {
+pub(crate) fn is_secret_label(tok: &str) -> bool {
     let lower = tok
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '['))
         .to_ascii_lowercase();
@@ -344,7 +366,7 @@ fn parse_signed_int_prefix(s: &str) -> Option<i32> {
     trimmed[..end].parse::<i32>().ok()
 }
 
-fn parse_known_exit_code(
+pub(crate) fn parse_known_exit_code(
     output: Option<&str>,
     structured_exit: Option<i32>,
 ) -> (Option<i32>, bool) {

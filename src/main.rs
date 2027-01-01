@@ -2,6 +2,7 @@
 
 mod formatting;
 mod handoff_cli;
+mod monitor_cli;
 
 use std::env;
 use std::fs;
@@ -20,8 +21,10 @@ Usage:
   pairtern --help
   pairtern status <RUN_ID>
   pairtern pending [--json | --summary]
+  pairtern monitor-snapshot [--limit <N>]
+  pairtern monitor --cli
   pairtern simulate <correct|flawed|failure> [--stop-after <delivery|claim|resolution>]
-  pairtern --store-root <DIR> <status|pending|simulate|handoff> ...
+  pairtern --store-root <DIR> <status|pending|monitor-snapshot|monitor|simulate|handoff> ...
   pairtern handoff pack                  Preview selected Rust source ranges from stdin
   pairtern handoff bundle                Windows, send one verified package from stdin
   pairtern handoff changes <RUN_ID>      Validate edits using a claim receipt on stdin
@@ -50,6 +53,9 @@ Read-only commands (never create or modify files or directories):
   status <RUN_ID>    Inspect derived protocol state for a single run
   pending [--json]   List incomplete or inconsistent runs sorted by ID
   pending --summary  Count runs by state without exposing identifiers
+  monitor-snapshot [--limit <N>]
+                     Output unified vendor-neutral JSON snapshot without CODEX_THREAD_ID
+  monitor --cli      Read-only terminal view refreshing every 2 seconds (Ctrl+C to exit)
 
 Offline simulation command (writes local .pairtern/ under store root):
   simulate <SCENARIO> [--stop-after <STAGE>]
@@ -325,6 +331,10 @@ fn run_cli() -> ExitCode {
             eprintln!("Usage: pairtern [--store-root <DIR>] pending [--json | --summary]");
             ExitCode::from(2)
         }
+        ["monitor-snapshot", rest @ ..] => {
+            monitor_cli::handle_monitor_snapshot(rest, store_root.as_deref())
+        }
+        ["monitor", rest @ ..] => monitor_cli::handle_monitor_cli(rest, store_root.as_deref()),
         ["simulate", rest @ ..] => handle_simulate(rest, store_root.as_deref()),
         ["handoff", rest @ ..] => handoff_cli::handle_handoff(rest, store_root.as_deref()),
         ["verify", "format"] => {

@@ -6,6 +6,8 @@ pub mod execution;
 pub mod git_worktree;
 pub mod handoff;
 pub mod host;
+pub mod monitor;
+pub mod monitor_storage;
 #[cfg(windows)]
 pub mod native;
 pub mod notification;
@@ -29,6 +31,17 @@ pub use handoff::{
 pub use host::{
     CapturedNotification, EVENT_ID_PREFIX, EventId, HostContext, HostDispatchResult, HostError,
     MockHost, NotificationEvent, NotificationHost, SafeReasonCode, SessionUuid,
+};
+pub use monitor::{
+    DEFAULT_MONITOR_SNAPSHOT_LIMIT, DisplayStatus, LastPreflightError, LivenessState,
+    MAX_ALLOWED_PREVIEW, MAX_CHANGED_FILES_PREVIEW, MAX_EVENT_SUMMARY_BYTES,
+    MAX_MONITOR_LIVE_BYTES, MAX_MONITOR_META_BYTES, MAX_PREFLIGHT_ERROR_BYTES, MAX_RECENT_EVENTS,
+    MAX_STEP_ID_BYTES, MONITOR_LIVE_SCHEMA, MONITOR_META_SCHEMA, MONITOR_PREFLIGHT_ERROR_SCHEMA,
+    MONITOR_SNAPSHOT_SCHEMA, MonitorActor, MonitorAggregator, MonitorEventKind, MonitorLive,
+    MonitorMeta, MonitorRunView, MonitorSnapshot, MonitorStage, MonitorStepLifecycle, NextActor,
+    NormalizedMonitorEvent, NotificationDisplayStatus, NotificationSummary, ParsedMonitorEvent,
+    SILENCE_THRESHOLD_SECS, TrustedDeliverySummary, is_safe_display_run_id, is_valid_step_id,
+    query_monitor_snapshot, query_monitor_snapshot_at,
 };
 pub use notification::{
     INTENT_FILE, MAX_NOTIFICATION_BYTES, NOTIFICATION_SCHEMA_VERSION, NOTIFICATIONS_DIR_NAME,

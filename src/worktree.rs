@@ -4,7 +4,7 @@ use crate::{
     Digest, HandoffStartReport, HostError, RunId, STORE_DIR_NAME, compute_sha256_digest,
     development::{
         self, FAILURE_DETAILS_SCHEMA, FailureDetails, Job, MAX_ANSWER, MAX_FAILURE_OFFENDING_PATHS,
-        MAX_PROMPT, Proposal, WorkerFailure,
+        MAX_PROMPT, MonitorLaunchSpec, Proposal, WorkerFailure,
     },
     execution::{CapturedTurn, ExecutionError, extract_validated_init_session},
     git_worktree::{
@@ -12,6 +12,8 @@ use crate::{
         query_git_status, verify_git_linked_identity,
         verify_git_snapshot_equivalence_with_baseline_ignored,
     },
+    monitor::{MonitorActor, MonitorStage, extract_safe_workspace_label},
+    monitor_storage::MonitorLiveSink,
     observation::{NativeObservationSummary, extract_native_observation},
     trusted::{OriginBinding, TransportObservation, VerifiedQueueRequest},
 };
@@ -1127,7 +1129,7 @@ where
         worker_prompt,
         model,
         None,
-        move |cwd, prompt, timeout| {
+        move |cwd, prompt, timeout, _live_sink| {
             capture(cwd, prompt, timeout)
                 .map(|ndjson| (ndjson, 0u64))
                 .map_err(|code| (code, None))
@@ -1136,6 +1138,7 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_worktree_worker_pipeline<C>(
     base_canon: &Path,
@@ -1149,6 +1152,39 @@ fn run_worktree_worker_pipeline<C>(
 ) -> Result<Proposal, WorkerFailure>
 where
     C: FnOnce(&Path, &str, u64) -> Result<(String, u64), (&'static str, Option<String>)>,
+{
+    run_worktree_worker_pipeline_monitored(
+        base_canon,
+        origin_thread,
+        verified,
+        req,
+        worker_prompt,
+        model,
+        git_runner,
+        None,
+        move |cwd, prompt, timeout, _sink| capture(cwd, prompt, timeout),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worktree_worker_pipeline_monitored<C>(
+    base_canon: &Path,
+    origin_thread: &str,
+    verified: &VerifiedWorktree,
+    req: &WorktreeRequest,
+    worker_prompt: &str,
+    model: &str,
+    git_runner: Option<&dyn GitCommandRunner>,
+    live_sink: Option<MonitorLiveSink>,
+    capture: C,
+) -> Result<Proposal, WorkerFailure>
+where
+    C: FnOnce(
+        &Path,
+        &str,
+        u64,
+        Option<MonitorLiveSink>,
+    ) -> Result<(String, u64), (&'static str, Option<String>)>,
 {
     let allowed_set: BTreeSet<&str> = req.allowed.iter().map(String::as_str).collect();
     // Confirm baseline did not drift before invoking the worker.
@@ -1280,22 +1316,29 @@ where
     }
 
     // Execute exactly one bounded capture from the approved canonical worktree cwd.
-    let (captured_ndjson, stderr_bytes) =
-        capture(&verified.canonical_cwd, worker_prompt, req.timeout_secs).map_err(
-            |(code, validated_session)| {
-                make_worker_failure(
-                    code,
-                    "capture",
-                    validated_session,
-                    Vec::new(),
-                    false,
-                    &verified.baseline.digest,
-                    None,
-                    true,
-                    Some(code),
-                )
-            },
-        )?;
+    let (captured_ndjson, stderr_bytes) = capture(
+        &verified.canonical_cwd,
+        worker_prompt,
+        req.timeout_secs,
+        live_sink.clone(),
+    )
+    .map_err(|(code, validated_session)| {
+        make_worker_failure(
+            code,
+            "capture",
+            validated_session,
+            Vec::new(),
+            false,
+            &verified.baseline.digest,
+            None,
+            true,
+            Some(code),
+        )
+    })?;
+
+    if let Some(sink) = live_sink.as_ref() {
+        sink.try_advance_stage(MonitorStage::VerifyingWorktree);
+    }
 
     let turn = CapturedTurn::parse(model, &verified.canonical_cwd_str, &captured_ndjson).map_err(
         |err| {
@@ -1812,17 +1855,35 @@ fn execute_worktree_bound_inner<C, S>(
     send: S,
 ) -> Result<HandoffStartReport, &'static str>
 where
-    C: FnOnce(&Path, &str, u64) -> Result<(String, u64), (&'static str, Option<String>)>,
+    C: FnOnce(
+        &Path,
+        &str,
+        u64,
+        Option<MonitorLiveSink>,
+    ) -> Result<(String, u64), (&'static str, Option<String>)>,
     S: FnOnce(VerifiedQueueRequest) -> TransportObservation,
 {
     let base_canon = canonicalize_local_dir(base)?;
     let _lock = WorktreeLockGuard::acquire(&base_canon, &verified.canonical_cwd)?;
     let origin_thread = origin.context().origin_thread_id().as_str().to_string();
 
-    let job = Job::LiveDetailed {
+    let monitor = MonitorLaunchSpec {
+        mode: "worktree".to_string(),
+        orchestrator: MonitorActor::sanitized("codex", "Codex", None),
+        executor: MonitorActor::sanitized("gemini", "Gemini", Some(model)),
+        workspace_label: extract_safe_workspace_label(&verified.canonical_cwd),
+        allowed: Some(req.allowed.clone()),
+        timeout_secs: Some(req.timeout_secs),
+        line_parser: Some(live::parse_agy_live_event),
+        session_config: None,
+        session_hooks: None,
+    };
+
+    let job = Job::MonitoredLiveDetailed {
         prompt: canonical_task_prompt,
-        worker: Box::new(move |_persisted_task| {
-            run_worktree_worker_pipeline(
+        monitor,
+        worker: Box::new(move |_persisted_task, live_sink| {
+            run_worktree_worker_pipeline_monitored(
                 &base_canon,
                 &origin_thread,
                 verified,
@@ -1830,6 +1891,7 @@ where
                 worker_prompt,
                 model,
                 git_runner,
+                live_sink,
                 capture,
             )
         }),
@@ -1904,7 +1966,7 @@ where
         &worker_prompt,
         model,
         Some(git_runner),
-        capture,
+        move |cwd, prompt, timeout, _live_sink| capture(cwd, prompt, timeout),
         send,
     )
 }
@@ -1955,13 +2017,14 @@ pub fn run_worktree(
             &worker_prompt,
             live::MODEL,
             Some(&git_runner),
-            |cwd, prompt, timeout| {
+            |cwd, prompt, timeout, live_sink| {
                 live::capture_agy_with_meta(
                     profile_ctx.agy_exe,
                     profile_ctx.agy_sha512,
                     cwd,
                     prompt,
                     timeout,
+                    live_sink,
                 )
                 .map(|out| (out.ndjson, out.stderr_bytes))
                 .map_err(|err| (err.code, err.validated_session))

@@ -58,7 +58,7 @@ ptern pending
 
 找到状态为 `ack_pending` 的运行。此时结论已经保存，只需核对 ACK。将 `ptern status <RUN_ID>` 中的占位符换成输出里的运行编号，即可查看详情。也可以在 `delivery` 或 `claim` 阶段停止。每次模拟都创建独立的运行，当前不支持自动续跑。
 
-`status`、`pending` 和 `--help` 均为只读命令。请参阅[模拟交付指南](docs/simulation.zh-CN.md)了解 `simulate` 写入的文件，参阅[交接协议](docs/protocol.zh-CN.md)了解记录格式，参阅[真实开发与工作树指南](docs/live.zh-CN.md)了解真实交接流程，或参阅[开发指南](docs/development.zh-CN.md)了解构建与测试步骤。
+`status`、`pending`、`monitor-snapshot`、`monitor --cli` 和 `--help` 均为只读命令。请参阅[离线观测与终端视图指南](docs/monitor.zh-CN.md)了解厂商中性只读快照（`pairtern [--store-root <DIR>] monitor-snapshot`）与每 2 秒刷新的终端视图（`pairtern [--store-root <DIR>] monitor --cli`），参阅[模拟交付指南](docs/simulation.zh-CN.md)了解 `simulate` 写入的文件，参阅[交接协议](docs/protocol.zh-CN.md)了解记录格式，参阅[真实开发与工作树指南](docs/live.zh-CN.md)了解真实交接流程，或参阅[开发指南](docs/development.zh-CN.md)了解构建与测试步骤。
 
 参阅 [Windows 自动检查与发布演练](docs/release.zh-CN.md)。
 

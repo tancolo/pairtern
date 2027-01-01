@@ -1,4 +1,8 @@
 //! A single text-only worker proposal. No paths or commands are interpreted.
+use crate::monitor::MonitorActor;
+use crate::monitor_storage::{
+    LiveLineParserFn, MonitorLiveSink, MonitorSessionConfig, MonitorSessionHooks,
+};
 use crate::{
     ArtifactPayload, DeliveryArtifact, DeliveryOutcome, Digest, MessageId, PROTOCOL_VERSION,
     RunRecord, SIMULATED_TASK_ID, SessionUuid, SimulationScenario, Timestamp,
@@ -121,17 +125,40 @@ pub(crate) struct WorkerFailure {
     pub details: Option<Box<FailureDetails>>,
 }
 
+pub(crate) struct MonitorLaunchSpec {
+    pub mode: String,
+    pub orchestrator: MonitorActor,
+    pub executor: MonitorActor,
+    pub workspace_label: Option<String>,
+    pub allowed: Option<Vec<String>>,
+    pub timeout_secs: Option<u64>,
+    pub line_parser: Option<LiveLineParserFn>,
+    pub session_config: Option<MonitorSessionConfig>,
+    pub session_hooks: Option<MonitorSessionHooks>,
+}
+
+#[cfg(test)]
 pub(crate) type Worker<'a> = Box<dyn FnOnce(&str) -> Result<Proposal, &'static str> + 'a>;
-pub(crate) type DetailedWorker<'a> = Box<dyn FnOnce(&str) -> Result<Proposal, WorkerFailure> + 'a>;
+pub(crate) type MonitoredWorker<'a> =
+    Box<dyn FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, &'static str> + 'a>;
+pub(crate) type MonitoredDetailedWorker<'a> =
+    Box<dyn FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, WorkerFailure> + 'a>;
 pub(crate) enum Job<'a> {
     Simulation(SimulationScenario),
+    #[cfg(test)]
     Live {
         prompt: &'a str,
         worker: Worker<'a>,
     },
-    LiveDetailed {
+    MonitoredLive {
         prompt: &'a str,
-        worker: DetailedWorker<'a>,
+        monitor: MonitorLaunchSpec,
+        worker: MonitoredWorker<'a>,
+    },
+    MonitoredLiveDetailed {
+        prompt: &'a str,
+        monitor: MonitorLaunchSpec,
+        worker: MonitoredDetailedWorker<'a>,
     },
 }
 
@@ -139,7 +166,9 @@ impl Job<'_> {
     pub(crate) fn binding(&self) -> (&'static str, Digest) {
         match self {
             Self::Simulation(_) => (SIMULATED_TASK_ID, fixed_task_input_digest()),
-            Self::Live { prompt, .. } | Self::LiveDetailed { prompt, .. } => {
+            #[cfg(test)]
+            Self::Live { prompt, .. } => (TASK, compute_sha256_digest(prompt.as_bytes())),
+            Self::MonitoredLive { prompt, .. } | Self::MonitoredLiveDetailed { prompt, .. } => {
                 (TASK, compute_sha256_digest(prompt.as_bytes()))
             }
         }

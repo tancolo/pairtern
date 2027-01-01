@@ -58,7 +58,7 @@ ptern pending
 
 Look for `ack_pending`. The decision is already saved, so only the acknowledgment needs checking. Use `ptern status <RUN_ID>` with the printed run ID to inspect it. You can also stop after `delivery` or `claim`. Each simulation starts a separate run. There is no automatic resume.
 
-`status`, `pending`, and `--help` are read-only. See the [simulation guide](docs/simulation.md) for the files written by `simulate`, the [protocol](docs/protocol.md) for record formats, the [live & worktree guide](docs/live.md) for real Windows handoffs, and the [development guide](docs/development.md) for builds and tests.
+`status`, `pending`, `monitor-snapshot`, `monitor --cli`, and `--help` are read-only. See the [monitor guide](docs/monitor.md) for the vendor-neutral offline snapshot (`pairtern [--store-root <DIR>] monitor-snapshot`) and 2-second terminal view (`pairtern [--store-root <DIR>] monitor --cli`), the [simulation guide](docs/simulation.md) for the files written by `simulate`, the [protocol](docs/protocol.md) for record formats, the [live & worktree guide](docs/live.md) for real Windows handoffs, and the [development guide](docs/development.md) for builds and tests.
 
 See [Windows CI and release rehearsals](docs/release.md).
 

@@ -2,12 +2,19 @@
 use super::{NativeTransport, TrustedLaunchPolicy, trusted_path};
 use crate::{
     HandoffStartReport,
-    development::{Job, MAX_ANSWER, MAX_PROMPT, Proposal},
+    development::{Job, MAX_ANSWER, MAX_PROMPT, MonitorLaunchSpec, Proposal},
     execution::{
         ExecutionError, extract_validated_init_session, validate_captured_stream,
         validate_strict_proposal_stream,
     },
+    monitor::{
+        MonitorActor, MonitorEventKind, MonitorStepLifecycle, ParsedMonitorEvent,
+        is_safe_relative_path,
+    },
+    monitor_storage::{MonitorLiveSink, MonitorSessionConfig, MonitorSessionHooks},
     notification::reject_duplicate_json_keys,
+    observation::{is_file_mutating_tool, is_file_reading_tool, parse_known_exit_code},
+    protocol::Timestamp,
     trusted::OriginBinding,
 };
 use serde::Deserialize;
@@ -33,6 +40,10 @@ use std::{
 type Check<T> = Result<T, &'static str>;
 pub const MODEL: &str = "gemini-4-neon-high";
 pub const DEFAULT_VERIFIED_AGY_VERSION: &str = "1.6.5";
+pub const STDOUT_BYTE_LIMIT: u64 = 8_000_000;
+pub const STDERR_BYTE_LIMIT: u64 = 256_000;
+pub const LIVE_READ_CHUNK_BYTES: usize = 8192;
+pub const LIVE_MAX_LINE_BYTES: usize = 64 * 1024;
 const MIN_CAPTURE_TIMEOUT_SECS: u64 = 1;
 const MAX_CAPTURE_TIMEOUT_SECS: u64 = 2700;
 const MAX_PROFILE_BYTES: u64 = 8192;
@@ -573,14 +584,489 @@ struct CallOutput {
     stderr_bytes: u64,
 }
 
-fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
+fn extract_json_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for &key in keys {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn extract_json_i32(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<i32> {
+    for &key in keys {
+        if let Some(v) = obj.get(key).and_then(Value::as_i64)
+            && let Ok(code) = i32::try_from(v)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn object_has_error_signal(obj: &serde_json::Map<String, Value>) -> bool {
+    for key in ["error", "tool_error", "error_message", "error_code"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+            && !matches!(v, Value::String(s) if s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    for key in [
+        "is_error",
+        "has_error",
+        "failed",
+        "denied",
+        "permission_denied",
+        "rejected",
+        "cancelled",
+        "canceled",
+        "timed_out",
+    ] {
+        if obj.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["status", "tool_status", "result_status"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let lower = s.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "error"
+                    | "failed"
+                    | "failure"
+                    | "denied"
+                    | "deny"
+                    | "permission_denied"
+                    | "rejected"
+                    | "timeout"
+                    | "timed_out"
+                    | "cancelled"
+                    | "canceled"
+                    | "aborted"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure L2 real-time AGY NDJSON line translator to vendor-neutral L1 `ParsedMonitorEvent`.
+///
+/// Strictly pure: never reads system clocks or global mutable state; identical input bytes
+/// always yield identical output. Never echoes raw command arguments, prompts, answers,
+/// reasoning, credentials, thread IDs, absolute worktree paths, or raw error text.
+/// Unknown inputs degrade safely to `Heartbeat`. Never parses shell semantics or treats
+/// `result` as formal delivery.
+pub fn parse_agy_live_event(line: &[u8]) -> Option<ParsedMonitorEvent> {
+    let trimmed_bytes = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .or_else(|| line.strip_suffix(b"\r"))
+        .unwrap_or(line);
+    if trimmed_bytes.is_empty() || trimmed_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+
+    let Ok(text) = std::str::from_utf8(trimmed_bytes) else {
+        return Some(ParsedMonitorEvent::new(
+            None,
+            MonitorEventKind::Heartbeat,
+            "Activity heartbeat",
+            None,
+            None,
+            None,
+        ));
+    };
+
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Some(ParsedMonitorEvent::new(
+            None,
+            MonitorEventKind::Heartbeat,
+            "Activity heartbeat",
+            None,
+            None,
+            None,
+        ));
+    };
+    let Some(obj) = value.as_object() else {
+        return Some(ParsedMonitorEvent::new(
+            None,
+            MonitorEventKind::Heartbeat,
+            "Activity heartbeat",
+            None,
+            None,
+            None,
+        ));
+    };
+
+    let source_at =
+        extract_json_str(obj, &["timestamp", "ts"]).and_then(|ts| Timestamp::new(ts).ok());
+
+    let Some(event) = obj.get("event").and_then(Value::as_str) else {
+        return Some(ParsedMonitorEvent::new(
+            source_at,
+            MonitorEventKind::Heartbeat,
+            "Activity heartbeat",
+            None,
+            None,
+            None,
+        ));
+    };
+
+    match event {
+        "init" => Some(ParsedMonitorEvent::new(
+            source_at,
+            MonitorEventKind::SessionStarted,
+            "Session started",
+            None,
+            None,
+            None,
+        )),
+        "error" => Some(ParsedMonitorEvent::new(
+            source_at,
+            MonitorEventKind::ErrorSignal,
+            "Executor stream error signal",
+            None,
+            None,
+            None,
+        )),
+        "result" => {
+            let status = obj
+                .get("result")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status == "SUCCESS" {
+                Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::Agent,
+                    "Executor stream finished (provisional)",
+                    None,
+                    None,
+                    None,
+                ))
+            } else {
+                Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::ErrorSignal,
+                    "Executor stream error signal",
+                    None,
+                    None,
+                    None,
+                ))
+            }
+        }
+        "step_update" => {
+            let Some(update) = obj.get("step_update").and_then(Value::as_object) else {
+                return Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::Heartbeat,
+                    "Activity heartbeat",
+                    None,
+                    None,
+                    None,
+                ));
+            };
+            let step_index = update.get("step_index").and_then(Value::as_u64);
+            let step_id = step_index.map(|idx| idx.to_string());
+            let step_type = update
+                .get("step_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let state = update.get("state").and_then(Value::as_str).unwrap_or("");
+            let step_lifecycle = match state {
+                "ACTIVE" => Some(MonitorStepLifecycle::Active),
+                "DONE" => Some(MonitorStepLifecycle::Done),
+                _ => None,
+            };
+            let tool_info = update.get("tool_info").and_then(Value::as_object);
+
+            let prefix = match step_index {
+                Some(idx) => format!("Step #{idx}: "),
+                None => String::new(),
+            };
+
+            if object_has_error_signal(update) || tool_info.is_some_and(object_has_error_signal) {
+                return Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::ErrorSignal,
+                    &format!("{prefix}step error signal"),
+                    None,
+                    step_id,
+                    step_lifecycle,
+                ));
+            }
+
+            match step_type {
+                "tool" => {
+                    let tool_name = update
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            tool_info
+                                .and_then(|ti| ti.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("");
+                    let params = tool_info
+                        .and_then(|ti| ti.get("parameters"))
+                        .and_then(Value::as_object);
+
+                    if tool_name == "run_command" || tool_name == "command_status" {
+                        let exit_code = if step_lifecycle == Some(MonitorStepLifecycle::Done) {
+                            let output = tool_info.and_then(|ti| {
+                                extract_json_str(ti, &["output", "Output"]).or_else(|| {
+                                    ti.get("result")
+                                        .and_then(Value::as_object)
+                                        .and_then(|r| extract_json_str(r, &["output", "Output"]))
+                                })
+                            });
+                            let structured_exit = tool_info.and_then(|ti| {
+                                extract_json_i32(ti, &["exit_code", "ExitCode"]).or_else(|| {
+                                    ti.get("result").and_then(Value::as_object).and_then(|r| {
+                                        extract_json_i32(r, &["exit_code", "ExitCode"])
+                                    })
+                                })
+                            });
+                            let (code, _unknown) = parse_known_exit_code(output, structured_exit);
+                            code
+                        } else {
+                            None
+                        };
+                        let summary = match (step_lifecycle, exit_code) {
+                            (Some(MonitorStepLifecycle::Active), _) => {
+                                format!("{prefix}running command")
+                            }
+                            (Some(MonitorStepLifecycle::Done), Some(code)) => {
+                                format!("{prefix}command finished (exit {code})")
+                            }
+                            (Some(MonitorStepLifecycle::Done), None) => {
+                                format!("{prefix}command finished")
+                            }
+                            (None, _) => format!("{prefix}command activity"),
+                        };
+                        Some(ParsedMonitorEvent::new(
+                            source_at,
+                            MonitorEventKind::Command,
+                            &summary,
+                            exit_code,
+                            step_id,
+                            step_lifecycle,
+                        ))
+                    } else if is_file_mutating_tool(tool_name) {
+                        let safe_rel = params
+                            .and_then(|p| {
+                                extract_json_str(
+                                    p,
+                                    &["Path", "path", "TargetFile", "file_path", "AbsolutePath"],
+                                )
+                            })
+                            .filter(|raw| is_safe_relative_path(raw));
+                        let summary = match (step_lifecycle, safe_rel) {
+                            (Some(MonitorStepLifecycle::Active), Some(rel)) => {
+                                format!("{prefix}editing {rel}")
+                            }
+                            (Some(MonitorStepLifecycle::Done), Some(rel)) => {
+                                format!("{prefix}edited {rel}")
+                            }
+                            (Some(MonitorStepLifecycle::Active), None) => {
+                                format!("{prefix}editing file")
+                            }
+                            (Some(MonitorStepLifecycle::Done), None) => {
+                                format!("{prefix}edited file")
+                            }
+                            (None, Some(rel)) => format!("{prefix}file edit activity {rel}"),
+                            (None, None) => format!("{prefix}file edit activity"),
+                        };
+                        Some(ParsedMonitorEvent::new(
+                            source_at,
+                            MonitorEventKind::FileEdit,
+                            &summary,
+                            None,
+                            step_id,
+                            step_lifecycle,
+                        ))
+                    } else if is_file_reading_tool(tool_name) {
+                        let safe_rel = params
+                            .and_then(|p| {
+                                extract_json_str(
+                                    p,
+                                    &["Path", "path", "TargetFile", "file_path", "AbsolutePath"],
+                                )
+                            })
+                            .filter(|raw| is_safe_relative_path(raw));
+                        let summary = match (step_lifecycle, safe_rel) {
+                            (Some(MonitorStepLifecycle::Active), Some(rel)) => {
+                                format!("{prefix}reading {rel}")
+                            }
+                            (Some(MonitorStepLifecycle::Done), Some(rel)) => {
+                                format!("{prefix}read {rel}")
+                            }
+                            (Some(MonitorStepLifecycle::Active), None) => {
+                                format!("{prefix}reading file")
+                            }
+                            (Some(MonitorStepLifecycle::Done), None) => {
+                                format!("{prefix}read file")
+                            }
+                            (None, Some(rel)) => format!("{prefix}file read activity {rel}"),
+                            (None, None) => format!("{prefix}file read activity"),
+                        };
+                        Some(ParsedMonitorEvent::new(
+                            source_at,
+                            MonitorEventKind::FileRead,
+                            &summary,
+                            None,
+                            step_id,
+                            step_lifecycle,
+                        ))
+                    } else {
+                        Some(ParsedMonitorEvent::new(
+                            source_at,
+                            MonitorEventKind::Heartbeat,
+                            &format!("{prefix}tool activity"),
+                            None,
+                            step_id,
+                            step_lifecycle,
+                        ))
+                    }
+                }
+                "agent_response" => Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::Agent,
+                    &format!("{prefix}agent activity"),
+                    None,
+                    step_id,
+                    step_lifecycle,
+                )),
+                "user_input" | "system_message" | "checkpoint" => Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::Heartbeat,
+                    &format!("{prefix}activity"),
+                    None,
+                    step_id,
+                    step_lifecycle,
+                )),
+                _ => Some(ParsedMonitorEvent::new(
+                    source_at,
+                    MonitorEventKind::Heartbeat,
+                    "Activity heartbeat",
+                    None,
+                    None,
+                    None,
+                )),
+            }
+        }
+        _ => Some(ParsedMonitorEvent::new(
+            source_at,
+            MonitorEventKind::Heartbeat,
+            "Activity heartbeat",
+            None,
+            None,
+            None,
+        )),
+    }
+}
+
+fn scan_chunk_lines(
+    slice: &[u8],
+    line_buf: &mut Vec<u8>,
+    line_overflowed: &mut bool,
+    sink: &MonitorLiveSink,
+) {
+    let mut pos = 0;
+    while pos < slice.len() {
+        match slice[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel_nl) => {
+                let seg = &slice[pos..pos + rel_nl];
+                if *line_overflowed {
+                    sink.try_send_oversized_heartbeat();
+                    *line_overflowed = false;
+                    line_buf.clear();
+                } else if line_buf.len().saturating_add(seg.len()) > LIVE_MAX_LINE_BYTES {
+                    line_buf.clear();
+                    sink.try_send_oversized_heartbeat();
+                } else {
+                    line_buf.extend_from_slice(seg);
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if !line_buf.is_empty() {
+                        sink.try_send_line(std::mem::take(line_buf));
+                    }
+                }
+                pos += rel_nl + 1;
+            }
+            None => {
+                let seg = &slice[pos..];
+                if !*line_overflowed {
+                    if line_buf.len().saturating_add(seg.len()) > LIVE_MAX_LINE_BYTES {
+                        *line_overflowed = true;
+                        line_buf.clear();
+                    } else {
+                        line_buf.extend_from_slice(seg);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Incrementally reads a stream in 8 KiB chunks while preserving exact `take(limit + 1)`
+/// limits, raw bytes, and error semantics. When `live_sink` is `Some`, scans lines up to
+/// 64 KiB across chunks and forwards via non-blocking `try_send` (oversized lines emit a
+/// heartbeat only; raw bytes remain completely intact).
+pub fn drain_stream_incremental<R: Read>(
+    stream: R,
+    limit: u64,
+    live_sink: Option<&MonitorLiveSink>,
+) -> Check<Vec<u8>> {
+    let mut limited = stream.take(limit + 1);
     let mut bytes = Vec::new();
-    stream
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "provider_io")?;
-    require(bytes.len() as u64 <= limit, "provider_limit")?;
+    let mut chunk = [0u8; LIVE_READ_CHUNK_BYTES];
+    let mut line_buf = Vec::new();
+    let mut line_overflowed = false;
+
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                bytes.extend_from_slice(slice);
+                if bytes.len() as u64 > limit {
+                    return Err("provider_limit");
+                }
+                if let Some(sink) = live_sink {
+                    scan_chunk_lines(slice, &mut line_buf, &mut line_overflowed, sink);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("provider_io"),
+        }
+    }
+
+    if let Some(sink) = live_sink {
+        if line_overflowed {
+            sink.try_send_oversized_heartbeat();
+        } else if !line_buf.is_empty() {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            if !line_buf.is_empty() {
+                sink.try_send_line(line_buf);
+            }
+        }
+    }
+
     Ok(bytes)
+}
+
+fn drain(stream: impl Read, limit: u64) -> Check<Vec<u8>> {
+    drain_stream_incremental(stream, limit, None)
 }
 
 fn has_minimal_stderr_warning(stderr_text: &str) -> bool {
@@ -626,6 +1112,7 @@ impl Client<'_> {
         args: &[&str],
         input: Option<Vec<u8>>,
         seconds: u64,
+        live_sink: Option<MonitorLiveSink>,
     ) -> Check<CallOutput> {
         let process_cwd = env::current_dir().ok();
         let env_pairs = build_client_env_from_lookup(
@@ -656,13 +1143,16 @@ impl Client<'_> {
             let out = tx.clone();
             thread::Builder::new()
                 .spawn(move || {
-                    let _ = out.send((0, drain(stdout, 8_000_000)));
+                    let _ = out.send((
+                        0,
+                        drain_stream_incremental(stdout, STDOUT_BYTE_LIMIT, live_sink.as_ref()),
+                    ));
                 })
                 .map_err(|_| "reader")?;
             let err = tx.clone();
             thread::Builder::new()
                 .spawn(move || {
-                    let _ = err.send((1, drain(stderr, 256_000)));
+                    let _ = err.send((1, drain(stderr, STDERR_BYTE_LIMIT)));
                 })
                 .map_err(|_| "reader")?;
             thread::Builder::new()
@@ -707,24 +1197,31 @@ impl Client<'_> {
         result
     }
 
-    fn call(&self, args: &[&str], input: Option<Vec<u8>>, seconds: u64) -> Check<String> {
-        self.call_with_meta(args, input, seconds).map(|o| o.stdout)
+    fn call(
+        &self,
+        args: &[&str],
+        input: Option<Vec<u8>>,
+        seconds: u64,
+        live_sink: Option<MonitorLiveSink>,
+    ) -> Check<String> {
+        self.call_with_meta(args, input, seconds, live_sink)
+            .map(|o| o.stdout)
     }
 
     fn preflight(&self, expected_version: &str) -> Check<()> {
         let args = preflight_cli_args();
         require(
-            self.call(&args, None, 30)?.trim() == expected_version,
+            self.call(&args, None, 30, None)?.trim() == expected_version,
             "provider_version",
         )
     }
 
-    fn propose(&self, prompt: &str) -> Check<Proposal> {
+    fn propose(&self, prompt: &str, live_sink: Option<MonitorLiveSink>) -> Check<Proposal> {
         let mut bytes = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
             .map_err(|_| "prompt")?;
         bytes.push(b'\n');
         let args = proposal_invocation_args(&self.settings);
-        let response = self.call(&args, Some(bytes), 260)?;
+        let response = self.call(&args, Some(bytes), 260, live_sink)?;
         require(
             fs::read_dir(self.cwd).is_ok_and(|mut r| r.next().is_none()),
             "workspace_changed",
@@ -765,7 +1262,7 @@ fn load_profile_from_home(home: &Path) -> Check<(PathBuf, Profile)> {
 }
 
 /// Only a trusted local caller supplies the process environment and private home.
-fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>> {
+fn launch(base: &Path, prompt: Option<&str>, mode: &str) -> Check<Option<HandoffStartReport>> {
     let raw = variable("CODEX_THREAD_ID")?;
     let binding = OriginBinding::resolve(Some(&raw)).map_err(|_| "origin_invalid")?;
     let home = PathBuf::from(variable("USERPROFILE")?);
@@ -802,9 +1299,21 @@ fn launch(base: &Path, prompt: Option<&str>) -> Check<Option<HandoffStartReport>
         let Some(prompt) = prompt else {
             return Ok(None);
         };
-        let job = Job::Live {
+        let monitor = MonitorLaunchSpec {
+            mode: mode.to_string(),
+            orchestrator: MonitorActor::sanitized("codex", "Codex", None),
+            executor: MonitorActor::sanitized("gemini", "Gemini", Some(MODEL)),
+            workspace_label: None,
+            allowed: None,
+            timeout_secs: Some(260),
+            line_parser: Some(parse_agy_live_event),
+            session_config: None,
+            session_hooks: None,
+        };
+        let job = Job::MonitoredLive {
             prompt,
-            worker: Box::new(|text| client.propose(text)),
+            monitor,
+            worker: Box::new(|text, live_sink| client.propose(text, live_sink)),
         };
         crate::development::start_bound(base, &binding, run, job, |request| {
             NativeTransport(policy).send(request)
@@ -821,11 +1330,107 @@ pub fn develop(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
         !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
         "invalid_prompt",
     )?;
-    launch(base, Some(prompt))?.ok_or("missing_delivery")
+    launch(base, Some(prompt), "develop")?.ok_or("missing_delivery")
+}
+
+pub fn develop_bundle(base: &Path, prompt: &str) -> Check<HandoffStartReport> {
+    require(
+        !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
+        "invalid_prompt",
+    )?;
+    launch(base, Some(prompt), "bundle")?.ok_or("missing_delivery")
 }
 
 pub fn doctor() -> Check<()> {
-    launch(Path::new("."), None).map(|_| ())
+    launch(Path::new("."), None, "doctor").map(|_| ())
+}
+
+/// Offline helper that executes a monitored proposal (`develop` or `bundle`) with injected
+/// worker and transport closures, exercising the exact monitor sidecar lifecycle without
+/// contacting any real AI provider.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_proposal_monitored_with_deps<W, S>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: crate::RunId,
+    mode: &str,
+    prompt: &str,
+    orchestrator: MonitorActor,
+    executor: MonitorActor,
+    worker: W,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    W: FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, &'static str>,
+    S: FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation,
+{
+    require(
+        !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
+        "invalid_prompt",
+    )?;
+    let monitor = MonitorLaunchSpec {
+        mode: mode.to_string(),
+        orchestrator,
+        executor,
+        workspace_label: None,
+        allowed: None,
+        timeout_secs: Some(260),
+        line_parser: Some(parse_agy_live_event),
+        session_config: None,
+        session_hooks: None,
+    };
+    let job = Job::MonitoredLive {
+        prompt,
+        monitor,
+        worker: Box::new(worker),
+    };
+    crate::development::start_bound(base, origin, run_id, job, send)
+        .map_err(|_| "handoff_interrupted_check_pending")
+}
+
+/// Offline helper that executes a monitored proposal with custom `MonitorSessionConfig` and
+/// `MonitorSessionHooks` so barrier/fault-injection tests can verify full `start_job` path
+/// isolation deterministically without real AI providers or sleeps.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_proposal_monitored_with_hooks<W, S>(
+    base: &Path,
+    origin: &OriginBinding,
+    run_id: crate::RunId,
+    mode: &str,
+    prompt: &str,
+    orchestrator: MonitorActor,
+    executor: MonitorActor,
+    session_config: MonitorSessionConfig,
+    session_hooks: MonitorSessionHooks,
+    worker: W,
+    send: S,
+) -> Result<HandoffStartReport, &'static str>
+where
+    W: FnOnce(&str, Option<MonitorLiveSink>) -> Result<Proposal, &'static str>,
+    S: FnOnce(crate::trusted::VerifiedQueueRequest) -> crate::trusted::TransportObservation,
+{
+    require(
+        !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT,
+        "invalid_prompt",
+    )?;
+    let monitor = MonitorLaunchSpec {
+        mode: mode.to_string(),
+        orchestrator,
+        executor,
+        workspace_label: None,
+        allowed: None,
+        timeout_secs: Some(260),
+        line_parser: Some(parse_agy_live_event),
+        session_config: Some(session_config),
+        session_hooks: Some(session_hooks),
+    };
+    let job = Job::MonitoredLive {
+        prompt,
+        monitor,
+        worker: Box::new(worker),
+    };
+    crate::development::start_bound(base, origin, run_id, job, send)
+        .map_err(|_| "handoff_interrupted_check_pending")
 }
 
 fn hash_file_sha512_readonly(path: &Path) -> Option<String> {
@@ -1220,7 +1825,7 @@ pub fn capture_agy(
     prompt: &str,
     timeout_secs: u64,
 ) -> Result<String, &'static str> {
-    capture_agy_with_meta(exe, sha512, cwd, prompt, timeout_secs)
+    capture_agy_with_meta(exe, sha512, cwd, prompt, timeout_secs, None)
         .map(|out| out.ndjson)
         .map_err(|err| err.code)
 }
@@ -1231,6 +1836,7 @@ pub(super) fn capture_agy_with_meta(
     cwd: &Path,
     prompt: &str,
     timeout_secs: u64,
+    live_sink: Option<MonitorLiveSink>,
 ) -> Result<CapturedAgyOutput, CaptureFailure> {
     let fail = |code: &'static str| CaptureFailure {
         code,
@@ -1266,7 +1872,7 @@ pub(super) fn capture_agy_with_meta(
     };
     let args = worktree_invocation_args(&client.settings);
     let captured = client
-        .call_with_meta(&args, Some(input), timeout_secs)
+        .call_with_meta(&args, Some(input), timeout_secs, live_sink)
         .map_err(fail)?;
 
     if let Err(err) = validate_captured_stream(&captured.stdout, None, MODEL, cwd_str) {

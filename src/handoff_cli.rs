@@ -300,7 +300,7 @@ pub(crate) fn handle_handoff(args: &[&str], explicit_store_root: Option<&Path>) 
                 let result = if action == "bundle" {
                     let text = prompt.trim_end_matches(['\r', '\n']);
                     pairtern::bundle::verify(&cwd, text)
-                        .and_then(|_| pairtern::native::develop(&store_root, text))
+                        .and_then(|_| pairtern::native::develop_bundle(&store_root, text))
                 } else {
                     pairtern::native::develop(&store_root, &prompt)
                 };

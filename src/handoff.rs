@@ -6,6 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::host::{EventId, HostContext, HostError, NotificationHost, SessionUuid};
+use crate::monitor::{MonitorMeta, MonitorStage};
+use crate::monitor_storage::MonitorSession;
 use crate::notification::{
     ExclusiveWriteOutcome, INTENT_FILE, LoadedNotificationRecords, NotificationError,
     NotificationIntentRecord, NotificationReceiptConflictRecord, NotificationReceiptRecord,
@@ -479,14 +481,38 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
         },
     )?;
 
-    // Only the reservation winner may run the worker.
+    // Only the reservation winner may start independent observation and run the worker.
+    let mut monitor_session: Option<MonitorSession> = None;
     let artifact = match job {
+        #[cfg(test)]
         crate::development::Job::Live { prompt, worker } => {
             let result = worker(prompt);
             crate::development::artifact(&run, &message_id, prompt, result, clock.next_timestamp()?)
         }
-        crate::development::Job::LiveDetailed { prompt, worker } => {
-            let result = worker(prompt);
+        crate::development::Job::MonitoredLive {
+            prompt,
+            monitor,
+            worker,
+        } => {
+            monitor_session = start_monitor_session_nonblocking(base_path, &run, monitor);
+            if let Some(session) = monitor_session.as_ref() {
+                session.advance_stage(MonitorStage::Executing);
+            }
+            let sink = monitor_session.as_ref().map(MonitorSession::sink);
+            let result = worker(prompt, sink);
+            crate::development::artifact(&run, &message_id, prompt, result, clock.next_timestamp()?)
+        }
+        crate::development::Job::MonitoredLiveDetailed {
+            prompt,
+            monitor,
+            worker,
+        } => {
+            monitor_session = start_monitor_session_nonblocking(base_path, &run, monitor);
+            if let Some(session) = monitor_session.as_ref() {
+                session.advance_stage(MonitorStage::Executing);
+            }
+            let sink = monitor_session.as_ref().map(MonitorSession::sink);
+            let result = worker(prompt, sink);
             crate::development::artifact_detailed(
                 &run,
                 &message_id,
@@ -505,6 +531,9 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
             clock.next_timestamp()?,
         ),
     };
+    if let Some(session) = monitor_session.as_ref() {
+        session.advance_stage(MonitorStage::RecordingDelivery);
+    }
     let delivery_outcome = artifact.outcome;
     let payload_digest = write_artifact_exclusive(base_path, &artifact)?;
 
@@ -549,9 +578,20 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
     }
 
     // Stage 5: Persist intent.json exclusively before notifying bound origin once, then receipt.json.
+    if let Some(session) = monitor_session.as_ref() {
+        session.advance_stage(MonitorStage::Notifying);
+    }
     let dispatch = dispatch_initial_handoff_notification_with_deps(
         base_path, host_ctx, &run_id, backend, clock, host,
     )?;
+
+    if let Some(mut session) = monitor_session {
+        let terminal = match persisted_delivery.outcome {
+            DeliveryOutcome::Success => MonitorStage::FinishedSuccess,
+            DeliveryOutcome::Failure => MonitorStage::FinishedFailure,
+        };
+        session.finish(terminal);
+    }
 
     Ok(HandoffStartReport {
         run_id: persisted_run.run_id,
@@ -567,6 +607,33 @@ pub(crate) fn start_job<B: ProtocolBackend, C: SimulationClock, H: NotificationH
         notification_dispatched: dispatch.dispatched_now,
         status: dispatch.status,
     })
+}
+
+fn start_monitor_session_nonblocking(
+    base_path: &Path,
+    run: &RunRecord,
+    monitor: crate::development::MonitorLaunchSpec,
+) -> Option<MonitorSession> {
+    let meta = MonitorMeta::new(
+        run.run_id.clone(),
+        &monitor.mode,
+        monitor.orchestrator,
+        monitor.executor,
+        monitor.workspace_label,
+        monitor.allowed.as_deref(),
+        monitor.timeout_secs,
+        run.created_at.clone(),
+    );
+    if monitor.session_config.is_some() || monitor.session_hooks.is_some() {
+        let mut cfg = monitor.session_config.unwrap_or_default();
+        if cfg.line_parser.is_none() {
+            cfg.line_parser = monitor.line_parser;
+        }
+        let hooks = monitor.session_hooks.unwrap_or_default();
+        MonitorSession::start_with_hooks(base_path, meta, cfg, hooks)
+    } else {
+        MonitorSession::start(base_path, meta, monitor.line_parser)
+    }
 }
 
 /// Idempotently verifies an existing bound `intent.json` and returns persisted notification state
@@ -1885,7 +1952,7 @@ fn build_claimed_run_status(
     }
 }
 
-fn load_strict_verified_artifact(
+pub(crate) fn load_strict_verified_artifact(
     base_path: &Path,
     run: &RunRecord,
     delivery: &DeliveryRecord,

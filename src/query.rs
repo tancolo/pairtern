@@ -170,7 +170,7 @@ pub fn format_pending(report: &PendingReport) -> String {
     out
 }
 
-fn derive_run_status(raw: RawRunInspection) -> RunStatus {
+pub(crate) fn derive_run_status(raw: RawRunInspection) -> RunStatus {
     let mut issues = raw.directory_errors;
 
     let run_missing = matches!(raw.run, RecordSlot::Missing);
