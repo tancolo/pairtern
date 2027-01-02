@@ -1059,15 +1059,18 @@ async function testEmptyManifestRecovery(scriptSource) {
     checkEqual(h.getNoticeBanners().length, 1, "must display single invalidation notice on empty manifest");
     check(!h.byId.get("storePickerView").classList.contains("hidden"), "empty picker view must be visible");
     check(
-      h.byId.get("storePickerView").textContent.includes("暂无可观测的 PairTern 存储"),
+      h.byId.get("storePickerView").textContent.includes("欢迎使用 PairTern"),
       "empty picker must display empty-state guidance"
     );
+    const emptyGuide = h.byId.get("storePickerView").textContent;
+    check(emptyGuide.includes(".\\pairtern.exe simulate flawed"), "offline demo command must be copyable");
+    check(emptyGuide.includes("--store-root") && emptyGuide.includes("rejected"), "explain demo and alternate stores");
     checkEqual(h.getPickerCards().length, 0, "empty manifest must have 0 store cards");
 
     phase = "repopulated";
     const refreshBtns = findAll(
       h.byId.get("storePickerView"),
-      (el) => el.tagName === "BUTTON" && el.textContent.includes("立即刷新列表")
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("刷新任务列表")
     );
     checkEqual(refreshBtns.length, 1, "empty state must have refresh list button");
     refreshBtns[0].click();

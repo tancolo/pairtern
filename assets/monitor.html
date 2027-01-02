@@ -344,6 +344,26 @@ nav {
   margin-bottom: 14px;
 }
 
+.demo-command {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: #edf4ff;
+  color: #143f85;
+  font-family: var(--font-mono);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.store-hint {
+  margin-top: 20px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .store-list {
   display: flex;
   flex-direction: column;
@@ -2996,20 +3016,17 @@ dialog::backdrop {
       });
       picker.appendChild(list);
     } else {
-      picker.appendChild(el("h2", "picker-title", "暂无可观测的 PairTern 存储"));
-      picker.appendChild(
-        el(
-          "p",
-          "picker-desc",
-          "当前目录没有 .pairtern/ 存储，且暂未发现已登记的显式存储根。发起新的真实任务并在正式建档后，本页面刷新即可发现并供您选择；您也可以直接使用 --store-root <目录> monitor 启动看板。"
-        )
-      );
-      var refreshBtn = el("button", "picker-btn", "立即刷新列表");
+      picker.appendChild(el("h2", "picker-title", "欢迎使用 PairTern"));
+      picker.appendChild(el("p", "picker-desc", "当前目录还没有可显示的任务。打开此目录的 PowerShell，运行以下命令即可体验离线模拟，无需配置 AI。"));
+      picker.appendChild(el("code", "demo-command", ".\\pairtern.exe simulate flawed"));
+      picker.appendChild(el("p", "picker-desc", "模拟会故意提交一份有错的结果。看到 rejected 和 completed 后，刷新任务列表即可查看复核过程。"));
+      var refreshBtn = el("button", "picker-btn", "刷新任务列表");
       refreshBtn.type = "button";
       refreshBtn.addEventListener("click", function () {
         fetchSnapshot(true, false);
       });
       picker.appendChild(refreshBtn);
+      picker.appendChild(el("p", "store-hint", "已有其他目录的任务？在该目录打开看板，或运行 .\\pairtern.exe --store-root \"目录路径\" monitor。"));
     }
   }
 
