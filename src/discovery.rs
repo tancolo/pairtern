@@ -70,7 +70,7 @@ pub(super) struct Candidates {
 }
 
 impl Candidates {
-    fn add(
+    pub(super) fn add(
         &mut self,
         tool: Tool,
         path: &Path,

@@ -48,8 +48,10 @@ $bin = (Resolve-Path .\pairtern.exe).Path
 & $bin setup
 ~~~
 
+Use `setup --lang en` or `setup --lang zh-CN`. Setup checks LC_ALL, LC_MESSAGES and LANG in order and defaults to English. Missing programs return exit code 1 without saving. Offline simulation and the monitor remain available.
+
 1. Verify the installation source, role and full path. For a read-only preview use `& $bin handoff doctor --print-profile`. It never runs candidates or writes the profile. Only matching pins populate the template. Keep this output private because it contains paths and digests.
-2. Select by number when several installations appear. Even one new candidate requires your confirmation. Type `SAVE` yourself only after verifying the files. Press Enter to cancel. Pipes, redirection and silent confirmation are rejected. A process with the same privileges could still simulate input.
+2. Select by number or press M to enter a full path. Q or Enter cancels. Even one new candidate requires your confirmation. Type `SAVE` yourself only after verifying the files. Press Enter to cancel. Pipes, redirection and silent confirmation are rejected. A process with the same privileges could still simulate input.
 3. PairTern computes AGY SHA-512 and Codex SHA-256. On first selection, AGY replacement, migration of a missing legacy version or an explicit `--agy`, confirmation allows one `--version` call on that file. Codex is never executed during setup. No copying hashes, manual version command or JSON editing is required.
 
 **Missing installation** — Check that the file exists. Discovery checks recorded paths, filtered PATH, `%LOCALAPPDATA%\agy\bin` and a small set of installation folders. The current Codex host hint is displayed first and cannot override a valid selection. Duplicate paths retain their source labels. Files directly in the current folder, Git worktrees and paths through reparse points are excluded. For custom locations, supply either or both verified absolute paths. Replace the examples below with your paths.
@@ -58,7 +60,7 @@ $bin = (Resolve-Path .\pairtern.exe).Path
 & $bin setup --agy 'D:\CLI Tools\agy.exe' --codex 'D:\CLI Tools\codex.exe'
 ~~~
 
-**After an upgrade** — Run `setup` again. Unchanged valid pins need no confirmation. A Codex-only change preserves the recorded AGY version. Select a new location if the old one disappeared. Use `--codex` to change a valid selection when the host hint conflicts. Use `--agy` to refresh a stale version. Review context conflicts using the table below and keep personal settings intact.
+**After an upgrade** — Run `setup` again. Unchanged valid pins need no confirmation. A Codex-only change preserves the recorded AGY version. Select a new location if the old one disappeared. Choose 3 to change Codex or specify `--codex` explicitly. Use `--agy` to refresh a stale version. Review context conflicts using the table below and keep personal settings intact.
 
 The profile at `%USERPROFILE%\.pairtern-live\live.json` relies on Windows user-directory permissions. Setup rechecks the files and profile before atomically replacing the profile from the same directory. Failed writes leave the previous record intact. Review concurrent edits before proceeding. Legacy diagnostics fall back to `1.6.5` for a missing version. New profiles never inherit that default. Rewrites preserve optional Git pins and omit the ignored legacy account field. Digests detect changes but cannot prove initial provenance or protect against a peer able to rewrite both files and configuration.
 

@@ -19,7 +19,7 @@ PairTern | Development handoff and offline simulation
 
 Usage:
   pairtern --help
-  pairtern setup [--agy <ABSOLUTE_EXE>] [--codex <ABSOLUTE_EXE>]  Interactive Windows setup
+  pairtern setup [--lang en|zh-CN] [--agy <ABSOLUTE_EXE>] [--codex <ABSOLUTE_EXE>]  Interactive Windows setup
   pairtern status <RUN_ID>
   pairtern pending [--json | --summary]
   pairtern monitor-snapshot [--limit <N>]
@@ -292,14 +292,11 @@ fn run_cli() -> ExitCode {
         #[cfg(windows)]
         return match pairtern::native::setup_interactive(args) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(code) => {
-                eprintln!("Setup stopped ({code}). No profile change.");
-                ExitCode::from(if code == "usage_invalid_arguments" {
-                    2
-                } else {
-                    1
-                })
-            }
+            Err(code) => ExitCode::from(if code == "usage_invalid_arguments" {
+                2
+            } else {
+                1
+            }),
         };
         #[cfg(not(windows))]
         {

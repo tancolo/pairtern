@@ -1802,6 +1802,16 @@ fn c1_setup_is_terminal_only_and_unknown_providers_never_start_jobs() {
         run(&["setup", "--agy", "relative"], "").status.code(),
         Some(2)
     );
+    assert_eq!(run(&["setup", "--lang", "bad"], "").status.code(), Some(2));
+    assert_eq!(
+        run(&["setup", "--lang", "en", "--lang", "zh-CN"], "")
+            .status
+            .code(),
+        Some(2)
+    );
+    let zh = run(&["setup", "--lang", "zh-CN"], "SAVE\n");
+    assert_eq!(zh.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&zh.stderr).contains("交互终端"));
     let piped = run(&["setup"], "SAVE\n");
     assert_eq!(piped.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&piped.stderr).contains("interactive_terminal_required"));
