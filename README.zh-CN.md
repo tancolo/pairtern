@@ -10,6 +10,8 @@ Windows 用户可以直接解压 ZIP 体验离线模拟，无需安装 Rust 或�
 
 ## 解压后试用
 
+双击解压目录中的 **Start-PairTern.cmd** 打开引导。按 1 运行离线模拟，再按 2 查看任务看板。按 3 或 4 分别进入中文或英文配置，按 Q 退出。直接使用 `pairtern.exe` 时需在终端中输入命令。
+
 将 ZIP 解压到新的可写目录，保持 `pairtern.exe` 与 `ptern.cmd` 同目录。在此目录打开普通 PowerShell。
 
 ~~~powershell
@@ -23,6 +25,8 @@ Windows 用户可以直接解压 ZIP 体验离线模拟，无需安装 Rust 或�
 如需单独存放记录，先创建可写的私人目录。模拟和查询使用同一目录，例如 `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' simulate flawed` 和 `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' pending --summary`。
 
 ## 真实协作前
+
+中文界面请运行 `.\pairtern.exe setup --lang zh-CN`。尚未安装两个 CLI 时，程序会列出缺项并提示如何离线试用，不写配置。已有配置时可沿用或单独更换任一程序。
 
 运行 `.\pairtern.exe setup`，按[配置指南](docs/live.zh-CN.md)核验并选择安装。PairTern 自动采集指纹及必要版本，升级后仍用同一命令。用 `.\pairtern.exe handoff doctor` 查看本地结果。**当前没有通过安全兼容性核验的 AGY 版本，真实派发暂停。** 配置成功不授予消费权限，账户与新增消费只能由用户本人在官方渠道处理。
 

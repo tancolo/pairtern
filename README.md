@@ -10,6 +10,8 @@ Extract the Windows ZIP to try the offline simulation. You do not need Rust or a
 
 ## Try the ZIP
 
+Double-click **Start-PairTern.cmd** in the extracted folder. Choose 1 for the offline demo, then 2 for the dashboard. Use 3 or 4 for setup in Chinese or English. Q exits. The executable itself expects a command in a terminal.
+
 Extract to a new writable folder. Keep `pairtern.exe` and `ptern.cmd` together and open ordinary PowerShell there.
 
 ~~~powershell
@@ -23,6 +25,8 @@ The simulation creates `.pairtern` here. The reviewer catches the error (`reject
 For separate storage, create a writable private folder first. Use the same root for both operations, for example `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' simulate flawed` and `& 'D:\PairTern Tools\pairtern.exe' --store-root 'D:\Private Runs' pending --summary`.
 
 ## Before live collaboration
+
+Use `.\pairtern.exe setup --lang en` for English or `--lang zh-CN` for Chinese. If either CLI is missing, setup lists what to install and how to try offline commands without saving a profile. You can keep or change previously selected programs.
 
 Run `.\pairtern.exe setup` and follow the [setup guide](docs/live.md) to verify and select installations. PairTern records fingerprints and the required version. Use the same command after upgrades. Check local results with `.\pairtern.exe handoff doctor`. **Live dispatch is paused because no AGY release has verified safety compatibility.** Setup grants no spending authority. Only the user may manage accounts and authorize new spending in official channels.
 
